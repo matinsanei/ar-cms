@@ -158,5 +158,105 @@
         "usersCount": 1
       }
     ]
+  },
+  {
+    "id": 9,
+    "documentId": "b65ad9c9-10d3-4491-9daf-000a8707a3be",
+    "firstname": "Sina",
+    "lastname": "Architect",
+    "username": "newadmin_1795376941757@pixelstack.io",
+    "email": "newadmin_1795376941757@pixelstack.io",
+    "isActive": true,
+    "blocked": false,
+    "preferedLanguage": "en",
+    "roles": [
+      {
+        "id": 1,
+        "name": "Super Admin",
+        "code": "strapi-super-admin",
+        "description": "Super Admin",
+        "usersCount": 1
+      }
+    ]
+  },
+  {
+    "id": 10,
+    "documentId": "003953ad-938e-485d-8875-8f1fcf2aafac",
+    "firstname": "Sina",
+    "lastname": "Architect",
+    "username": "newadmin_1795377024582@pixelstack.io",
+    "email": "newadmin_1795377024582@pixelstack.io",
+    "isActive": true,
+    "blocked": false,
+    "preferedLanguage": "en",
+    "roles": [
+      {
+        "id": 1,
+        "name": "Super Admin",
+        "code": "strapi-super-admin",
+        "description": "Super Admin",
+        "usersCount": 1
+      }
+    ]
+  },
+  {
+    "id": 11,
+    "documentId": "694b654e-ed56-4389-9193-2e7046fc8b90",
+    "firstname": "Sina",
+    "lastname": "Architect",
+    "username": "newadmin_1795377923135@pixelstack.io",
+    "email": "newadmin_1795377923135@pixelstack.io",
+    "isActive": true,
+    "blocked": false,
+    "preferedLanguage": "en",
+    "roles": [
+      {
+        "id": 1,
+        "name": "Super Admin",
+        "code": "strapi-super-admin",
+        "description": "Super Admin",
+        "usersCount": 1
+      }
+    ]
+  },
+  {
+    "id": 12,
+    "documentId": "dd7297c4-0526-48a0-93b1-99d35e1eb721",
+    "firstname": "Sina",
+    "lastname": "Architect",
+    "username": "newadmin_1795378133998@pixelstack.io",
+    "email": "newadmin_1795378133998@pixelstack.io",
+    "isActive": true,
+    "blocked": false,
+    "preferedLanguage": "en",
+    "roles": [
+      {
+        "id": 1,
+        "name": "Super Admin",
+        "code": "strapi-super-admin",
+        "description": "Super Admin",
+        "usersCount": 1
+      }
+    ]
+  },
+  {
+    "id": 13,
+    "documentId": "7456e26e-0d6d-4996-aefa-010809b5f766",
+    "firstname": "Sina",
+    "lastname": "Architect",
+    "username": "newadmin_1795378903683@pixelstack.io",
+    "email": "newadmin_1795378903683@pixelstack.io",
+    "isActive": true,
+    "blocked": false,
+    "preferedLanguage": "en",
+    "roles": [
+      {
+        "id": 1,
+        "name": "Super Admin",
+        "code": "strapi-super-admin",
+        "description": "Super Admin",
+        "usersCount": 1
+      }
+    ]
   }
 ]

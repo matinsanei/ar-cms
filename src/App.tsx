@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Sidebar } from './components/Sidebar';
 import { ContentTypeBuilder } from './pages/ContentTypeBuilder';
 import { ContentManager } from './pages/ContentManager';
+import { InternationalizationSettings } from './pages/InternationalizationSettings';
 import { ContentTypeSchema } from './types/schema';
 import { cmsService } from './services/api';
 
@@ -65,6 +66,11 @@ export const App: React.FC = () => {
                 Media Library connected to MinIO bucket (Assets & Uploads).
               </div>
             } 
+          />
+
+          <Route 
+            path="/settings/internationalization" 
+            element={<InternationalizationSettings />} 
           />
         </Routes>
       </div>

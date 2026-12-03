@@ -117,7 +117,9 @@
 
       /* Modals & Dropdowns - Dark */
       html.dark div[data-state="open"][role="dialog"],
-      html.dark [data-radix-popper-content-wrapper] > div {
+      html.dark [role="menu"],
+      html.dark [role="listbox"],
+      html.dark [data-radix-menu-content] {
         background-color: #161b22 !important;
         border: 1px solid #30363d !important;
         box-shadow: 0 16px 36px 0 rgba(1, 4, 9, 0.85) !important;
@@ -125,10 +127,37 @@
 
       /* Modals & Dropdowns - Light */
       html:not(.dark) div[data-state="open"][role="dialog"],
-      html:not(.dark) [data-radix-popper-content-wrapper] > div {
+      html:not(.dark) [role="menu"],
+      html:not(.dark) [role="listbox"],
+      html:not(.dark) [data-radix-menu-content] {
         background-color: #ffffff !important;
         border: 1px solid #e1e4e8 !important;
         box-shadow: 0 16px 36px 0 rgba(0, 0, 0, 0.12) !important;
+      }
+
+      /* High-contrast Crystal Clear Tooltips */
+      [role="tooltip"],
+      [data-radix-tooltip-content] {
+        background-color: #1f242c !important;
+        color: #ffffff !important;
+        border: 1px solid #383e47 !important;
+        border-radius: 6px !important;
+        padding: 5px 10px !important;
+        font-size: 11px !important;
+        font-weight: 600 !important;
+        letter-spacing: 0.01em !important;
+        line-height: 1.3 !important;
+        box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45) !important;
+        z-index: 999999 !important;
+        pointer-events: none !important;
+      }
+
+      [role="tooltip"] *,
+      [data-radix-tooltip-content] * {
+        color: #ffffff !important;
+        fill: #ffffff !important;
+        font-size: 11px !important;
+        font-weight: 600 !important;
       }
 
       /* Clean Inputs - Dark */

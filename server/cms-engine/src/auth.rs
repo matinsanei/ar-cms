@@ -18,18 +18,26 @@ pub fn hash_password(password: &str) -> Result<String> {
     Ok(hash)
 }
 
-/// Verify a raw password against a bcrypt hash (with plaintext fallback for migration)
+/// Verify a raw password against a bcrypt hash. Plaintext "hashes" are never
+/// accepted: an empty or malformed hash means the account cannot log in.
 pub fn verify_password(password: &str, hash: &str) -> bool {
-    if hash.is_empty() {
+    if hash.is_empty() || !hash.starts_with("$2") {
         return false;
     }
-    if let Ok(valid) = bcrypt::verify(password, hash) {
-        if valid {
-            return true;
-        }
+    bcrypt::verify(password, hash).unwrap_or(false)
+}
+
+/// Generate an ephemeral 256-bit secret for JWT signing when no stable secret
+/// was injected through the environment.
+pub fn random_secret() -> String {
+    use sha2::{Digest, Sha256};
+    let mut seed = String::new();
+    for _ in 0..4 {
+        seed.push_str(&uuid::Uuid::new_v4().simple().to_string());
     }
-    // Allow legacy plaintext match during transition
-    password == hash
+    let mut hasher = Sha256::new();
+    hasher.update(seed.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// Generate a signed JWT for an admin user
@@ -84,6 +92,7 @@ mod tests {
         assert!(verify_password(raw_pass, &hash), "Valid password must verify against hash");
         assert!(!verify_password("WrongPassword!", &hash), "Wrong password must be rejected");
         assert!(!verify_password(raw_pass, ""), "Empty hash must be rejected");
+        assert!(!verify_password(raw_pass, raw_pass), "Plaintext fallback must be rejected");
     }
 
     #[test]

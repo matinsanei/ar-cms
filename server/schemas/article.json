@@ -4,13 +4,18 @@
   "info": {
     "singularName": "article",
     "pluralName": "articles",
-    "displayName": "Article",
-    "description": "News articles and blog posts"
+    "displayName": "Article"
   },
   "options": {
     "draftAndPublish": true
   },
   "attributes": {
+    "isFeatured": {
+      "type": "boolean",
+      "required": false,
+      "unique": false,
+      "default": false
+    },
     "title": {
       "type": "string",
       "required": true,
@@ -20,6 +25,17 @@
       "type": "text",
       "required": false,
       "unique": false
+    },
+    "views": {
+      "type": "integer",
+      "required": false,
+      "unique": false,
+      "default": 0
+    },
+    "slug": {
+      "type": "string",
+      "required": false,
+      "unique": true
     }
   }
 }

@@ -6,10 +6,11 @@ mod query;
 mod webhook;
 
 use axum::{
-    extract::{FromRef, Path, Query, State},
-    http::{header, Method, StatusCode},
-    response::{IntoResponse, Json},
-    routing::{get, post},
+    extract::{DefaultBodyLimit, FromRef, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Json, Response},
+    routing::{get, post, put},
     Router,
 };
 use serde::Deserialize;
@@ -19,7 +20,7 @@ use std::fs;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeDir;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
@@ -36,7 +37,6 @@ pub struct AppState {
     pub uploads_dir: PathBuf,
     pub db: Arc<db::Database>,
     pub jwt_secret: String,
-    pub strict_auth: bool,
     pub webhook_dispatcher: webhook::WebhookDispatcher,
     pub schemas: RwLock<HashMap<String, ContentTypeSchema>>,
     pub entries: RwLock<HashMap<String, Vec<ContentEntry>>>,
@@ -48,6 +48,10 @@ pub struct AppState {
     pub admin_tokens: RwLock<Vec<ApiToken>>,
     pub transfer_tokens: RwLock<Vec<ApiToken>>,
     pub media_assets: RwLock<Vec<MediaAsset>>,
+    pub locales: RwLock<Vec<Locale>>,
+    pub active_editors: RwLock<HashMap<String, Vec<ActiveEditor>>>,
+    /// Failed login attempts keyed by lowercased email: (count, first_attempt_unix).
+    pub login_failures: RwLock<HashMap<String, (u32, i64)>>,
 }
 
 impl AppState {
@@ -55,11 +59,20 @@ impl AppState {
         let uploads_dir = data_dir.join("uploads");
         let _ = fs::create_dir_all(&uploads_dir);
 
-        let jwt_secret = std::env::var("JWT_SECRET")
-            .unwrap_or_else(|_| "pixelstack-super-secret-jwt-key-2026".to_string());
-        let strict_auth = std::env::var("CMS_STRICT_AUTH")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
+        // Never fall back to a hardcoded signing key. If JWT_SECRET is absent we
+        // generate an ephemeral, high-entropy secret: existing sessions are
+        // invalidated on restart, which is the safe failure mode.
+        let jwt_secret = match std::env::var("JWT_SECRET") {
+            Ok(secret) if secret.len() >= 32 => secret,
+            _ => {
+                let ephemeral = auth::random_secret();
+                tracing::warn!(
+                    "JWT_SECRET is missing or shorter than 32 chars; using an ephemeral secret. \
+                     Set JWT_SECRET to keep admin sessions across restarts."
+                );
+                ephemeral
+            }
+        };
         let webhook_dispatcher = webhook::WebhookDispatcher::new();
 
         // 1. Load admins from DB, fallback to admins.json or seed
@@ -78,37 +91,45 @@ impl AppState {
             }
         }
 
-        let no_seed = std::env::var("CMS_NO_SEED").map(|v| v == "1" || v == "true").unwrap_or(false);
+        let no_seed = std::env::var("CMS_NO_SEED")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false);
         if admins.is_empty() && !no_seed {
-            // Seed default admin with secure bcrypt hashed password
-            let default_pass_hash = auth::hash_password("Password123!").unwrap_or_default();
-            let default_admin = AdminUser {
-                id: 1,
-                document_id: uuid::Uuid::new_v4().to_string(),
-                firstname: "Matin".to_string(),
-                lastname: "Dev".to_string(),
-                username: "matin@pixelstack.io".to_string(),
-                email: "matin@pixelstack.io".to_string(),
-                is_active: true,
-                blocked: false,
-                prefered_language: Some("en".to_string()),
-                roles: vec![AdminRole {
-                    id: 1,
-                    name: "Super Admin".to_string(),
-                    code: "strapi-super-admin".to_string(),
-                    description: "Super Admin".to_string(),
-                    users_count: 1,
-                }],
-                password_hash: default_pass_hash,
-            };
-            let _ = db.upsert_admin(&default_admin).await;
-            admins.push(default_admin);
-        } else {
-            // Ensure any legacy admin with empty password gets hashed
-            for admin in admins.iter_mut() {
-                if admin.password_hash.is_empty() {
-                    admin.password_hash = auth::hash_password("Password123!").unwrap_or_default();
-                    let _ = db.upsert_admin(admin).await;
+            // Seeding is opt-in and requires an explicit password. There is no
+            // built-in default credential. Legacy admins with an empty hash are
+            // left unusable rather than silently reset to a known password.
+            match std::env::var("CMS_SEED_ADMIN_PASSWORD") {
+                Ok(pass) if pass.len() >= 12 => {
+                    let email = std::env::var("CMS_SEED_ADMIN_EMAIL")
+                        .unwrap_or_else(|_| "matin@pixelstack.io".to_string());
+                    let default_admin = AdminUser {
+                        id: 1,
+                        document_id: uuid::Uuid::new_v4().to_string(),
+                        firstname: "Admin".to_string(),
+                        lastname: "".to_string(),
+                        username: email.clone(),
+                        email,
+                        is_active: true,
+                        blocked: false,
+                        prefered_language: Some("en".to_string()),
+                        roles: vec![AdminRole {
+                            id: 1,
+                            name: "Super Admin".to_string(),
+                            code: "strapi-super-admin".to_string(),
+                            description: "Super Admin".to_string(),
+                            users_count: 1,
+                        }],
+                        password_hash: auth::hash_password(&pass).unwrap_or_default(),
+                    };
+                    let _ = db.upsert_admin(&default_admin).await;
+                    admins.push(default_admin);
+                }
+                _ => {
+                    tracing::warn!(
+                        "No admin account exists and CMS_SEED_ADMIN_PASSWORD is not set. \
+                         Provide CMS_SEED_ADMIN_PASSWORD or POST /admin/register-admin with \
+                         CMS_REGISTRATION_TOKEN to bootstrap the first super admin."
+                    );
                 }
             }
         }
@@ -232,13 +253,41 @@ impl AppState {
             HashMap::new()
         };
 
+        // 9. Load locales
+        let mut locales = db.load_locales().await.unwrap_or_default();
+        if locales.is_empty() {
+            let locales_file = data_dir.join("locales.json");
+            if locales_file.exists() {
+                if let Ok(c) = fs::read_to_string(&locales_file) {
+                    if let Ok(file_locales) = serde_json::from_str::<Vec<Locale>>(&c) {
+                        for l in &file_locales {
+                            let _ = db.insert_locale(l).await;
+                        }
+                        locales = file_locales;
+                    }
+                }
+            }
+        }
+        if locales.is_empty() {
+            let now = chrono::Utc::now().to_rfc3339();
+            let default_locale = Locale {
+                id: 1,
+                name: "English (en)".to_string(),
+                code: "en".to_string(),
+                is_default: true,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            let _ = db.insert_locale(&default_locale).await;
+            locales.push(default_locale);
+        }
+
         Self {
             schemas_dir,
             data_dir,
             uploads_dir,
             db,
             jwt_secret,
-            strict_auth,
             webhook_dispatcher,
             schemas: RwLock::new(schemas),
             entries: RwLock::new(initial_entries),
@@ -250,12 +299,31 @@ impl AppState {
             admin_tokens: RwLock::new(admin_tokens),
             transfer_tokens: RwLock::new(transfer_tokens),
             media_assets: RwLock::new(media_assets),
+            locales: RwLock::new(locales),
+            active_editors: RwLock::new(HashMap::new()),
+            login_failures: RwLock::new(HashMap::new()),
         }
     }
 
+    pub async fn default_locale_code(&self) -> String {
+        let locales = self.locales.read().await;
+        locales.iter()
+            .find(|l| l.is_default)
+            .map(|l| l.code.clone())
+            .unwrap_or_else(|| "en".to_string())
+    }
+
+    pub async fn save_locales(&self) -> anyhow::Result<()> {
+        let locales = self.locales.read().await;
+        let pt = serde_json::to_string_pretty(&*locales)?;
+        let locales_file = self.data_dir.join("locales.json");
+        fs::write(locales_file, pt)?;
+        Ok(())
+    }
+
     pub async fn persist_schema(&self, schema: &ContentTypeSchema) -> anyhow::Result<()> {
+        let file_name = safe_schema_filename(&schema.info.singular_name)?;
         let _ = self.db.upsert_content_type(schema).await;
-        let file_name = format!("{}.json", schema.info.singular_name);
         let path = self.schemas_dir.join(file_name);
         let formatted = serde_json::to_string_pretty(schema)?;
         fs::write(&path, formatted)?;
@@ -342,6 +410,69 @@ impl AppState {
 
 pub struct AuthAdmin(pub AdminUser);
 
+fn is_super_admin(user: &AdminUser) -> bool {
+    user.roles.iter().any(|r| r.code == "strapi-super-admin")
+}
+
+/// Length-checked constant-time string comparison for one-time registration
+/// tokens. Length leakage is acceptable; content leakage is not.
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn unauthorized(message: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "data": null,
+            "error": {
+                "status": 401,
+                "name": "UnauthorizedError",
+                "message": message
+            }
+        })),
+    )
+}
+
+async fn authenticate_admin(headers: &HeaderMap, state: &AppState) -> Option<AdminUser> {
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(auth_val) = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) {
+        if let Some(token) = auth_val.strip_prefix("Bearer ") {
+            candidates.push(token.trim());
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|h| h.to_str().ok()) {
+        for cookie in cookie_hdr.split(';') {
+            let mut cparts = cookie.trim().splitn(2, '=');
+            if let (Some(k), Some(v)) = (cparts.next(), cparts.next()) {
+                if k == "jwtToken" {
+                    candidates.push(v);
+                }
+            }
+        }
+    }
+
+    for token in candidates {
+        if let Ok(claims) = auth::verify_jwt(token, &state.jwt_secret) {
+            let admins = state.admins.read().await;
+            if let Some(user) = admins
+                .iter()
+                .find(|u| (u.id == claims.user_id || u.document_id == claims.sub) && !u.blocked && u.is_active)
+            {
+                return Some(user.clone());
+            }
+        }
+    }
+    None
+}
+
 #[axum::async_trait]
 impl<S> axum::extract::FromRequestParts<S> for AuthAdmin
 where
@@ -355,83 +486,133 @@ where
         state: &S,
     ) -> Result<Self, Self::Rejection> {
         let app_state = Arc::<AppState>::from_ref(state);
+        match authenticate_admin(&parts.headers, &app_state).await {
+            Some(user) => Ok(AuthAdmin(user)),
+            None => Err(unauthorized("Missing or invalid credentials")),
+        }
+    }
+}
 
-        // 1. Authorization header: Bearer <jwt>
-        if let Some(auth_val) = parts.headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) {
-            if let Some(token) = auth_val.strip_prefix("Bearer ") {
-                let token = token.trim();
-                if let Ok(claims) = auth::verify_jwt(token, &app_state.jwt_secret) {
-                    let admins = app_state.admins.read().await;
-                    if let Some(user) = admins
-                        .iter()
-                        .find(|u| (u.id == claims.user_id || u.document_id == claims.sub) && !u.blocked && u.is_active)
-                    {
-                        return Ok(AuthAdmin(user.clone()));
-                    }
-                }
+/// Routes that only a super admin may use. Self-service `/admin/users/me*`
+/// endpoints are explicitly kept available to every authenticated admin.
+fn super_admin_only(method: &Method, path: &str) -> bool {
+    if path == "/admin/users/me" || path.starts_with("/admin/users/me/") {
+        return false;
+    }
+    if path.starts_with("/admin/users")
+        || path.starts_with("/admin/roles")
+        || path.starts_with("/admin/webhooks")
+        || path.starts_with("/admin/api-tokens")
+        || path.starts_with("/admin/admin-tokens")
+        || path.starts_with("/admin/transfer")
+        || path == "/admin/debug-dump"
+        || path == "/admin/audit-logs"
+    {
+        return true;
+    }
+    if path.starts_with("/content-type-builder") && method != Method::GET {
+        return true;
+    }
+    false
+}
 
-                // Allow legacy test token
-                if token == "matin-cms-jwt-token-admin" {
-                    let admins = app_state.admins.read().await;
-                    if let Some(user) = admins.first() {
-                        return Ok(AuthAdmin(user.clone()));
-                    }
-                }
-
-                return Err((
-                    StatusCode::UNAUTHORIZED,
+async fn require_admin(
+    State(state): State<Arc<AppState>>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    match authenticate_admin(req.headers(), &state).await {
+        Some(user) => {
+            if super_admin_only(req.method(), req.uri().path()) && !is_super_admin(&user) {
+                return (
+                    StatusCode::FORBIDDEN,
                     Json(json!({
                         "data": null,
                         "error": {
-                            "status": 401,
-                            "name": "UnauthorizedError",
-                            "message": "Invalid or expired token"
+                            "status": 403,
+                            "name": "ForbiddenError",
+                            "message": "Super admin role required"
                         }
                     })),
-                ));
+                )
+                    .into_response();
             }
+            req.extensions_mut().insert(user);
+            next.run(req).await
         }
-
-        // 2. Cookie: jwtToken
-        if let Some(cookie_hdr) = parts.headers.get(header::COOKIE).and_then(|h| h.to_str().ok()) {
-            for cookie in cookie_hdr.split(';') {
-                let mut cparts = cookie.trim().split('=');
-                if let (Some(k), Some(v)) = (cparts.next(), cparts.next()) {
-                    if k == "jwtToken" {
-                        if let Ok(claims) = auth::verify_jwt(v, &app_state.jwt_secret) {
-                            let admins = app_state.admins.read().await;
-                            if let Some(user) = admins
-                                .iter()
-                                .find(|u| (u.id == claims.user_id || u.document_id == claims.sub) && !u.blocked && u.is_active)
-                            {
-                                return Ok(AuthAdmin(user.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Fallback for test contracts when strict auth is not enforced
-        if !app_state.strict_auth {
-            let admins = app_state.admins.read().await;
-            if let Some(user) = admins.first() {
-                return Ok(AuthAdmin(user.clone()));
-            }
-        }
-
-        Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "data": null,
-                "error": {
-                    "status": 401,
-                    "name": "UnauthorizedError",
-                    "message": "Missing or invalid credentials"
-                }
-            })),
-        ))
+        None => unauthorized("Missing or invalid credentials").into_response(),
     }
+}
+
+/// Schema file names are derived from the singular name, so they must be a
+/// safe single path component. This closes the `../../x` write/delete path.
+fn safe_schema_filename(singular_name: &str) -> anyhow::Result<String> {
+    let valid = !singular_name.is_empty()
+        && singular_name.len() <= 64
+        && singular_name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_lowercase())
+            .unwrap_or(false)
+        && singular_name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !valid {
+        anyhow::bail!("Invalid schema name: use lowercase letters, digits and '-' only");
+    }
+    Ok(format!("{}.json", singular_name))
+}
+
+fn registration_token_valid(provided: Option<&str>) -> bool {
+    match (std::env::var("CMS_REGISTRATION_TOKEN"), provided) {
+        (Ok(expected), Some(provided)) if expected.len() >= 16 => ct_eq(&expected, provided),
+        _ => false,
+    }
+}
+
+fn cookie_secure() -> bool {
+    std::env::var("CMS_COOKIE_SECURE")
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true)
+}
+
+fn session_cookie(token: &str, max_age_secs: u64) -> String {
+    let secure = if cookie_secure() { "; Secure" } else { "" };
+    format!(
+        "jwtToken={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{}",
+        token, max_age_secs, secure
+    )
+}
+
+fn clear_session_cookie() -> String {
+    let secure = if cookie_secure() { "; Secure" } else { "" };
+    format!(
+        "jwtToken=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{}",
+        secure
+    )
+}
+
+const ADMIN_JWT_TTL_SECS: u64 = 12 * 60 * 60;
+const MAX_LOGIN_FAILURES: u32 = 5;
+const LOGIN_WINDOW_SECS: i64 = 15 * 60;
+
+async fn login_blocked(state: &AppState, key: &str) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    let failures = state.login_failures.read().await;
+    matches!(
+        failures.get(key),
+        Some((count, first)) if *count >= MAX_LOGIN_FAILURES && now - *first < LOGIN_WINDOW_SECS
+    )
+}
+
+async fn record_login_failure(state: &AppState, key: &str) {
+    let now = chrono::Utc::now().timestamp();
+    let mut failures = state.login_failures.write().await;
+    let entry = failures.entry(key.to_string()).or_insert((0, now));
+    if now - entry.1 >= LOGIN_WINDOW_SECS {
+        *entry = (0, now);
+    }
+    entry.0 += 1;
 }
 
 // ========================
@@ -483,15 +664,32 @@ async fn main() -> anyhow::Result<()> {
     let database = Arc::new(db::Database::init(&data_dir).await?);
     let state = Arc::new(AppState::new(schemas_dir, data_dir.clone(), database).await);
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(vec![Method::GET, Method::POST, Method::PUT, Method::DELETE])
-        .allow_headers(vec![header::CONTENT_TYPE, header::AUTHORIZATION]);
+    let cors = match std::env::var("CMS_CORS_ORIGINS") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let origins: Vec<HeaderValue> = raw
+                .split(',')
+                .filter_map(|origin| origin.trim().parse::<HeaderValue>().ok())
+                .collect();
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_credentials(true)
+                .allow_methods(vec![Method::GET, Method::POST, Method::PUT, Method::DELETE])
+                .allow_headers(vec![header::CONTENT_TYPE, header::AUTHORIZATION])
+        }
+        // No CORS layer origins means cross-origin browser access is denied;
+        // same-origin (the proxied admin SPA) continues to work.
+        _ => CorsLayer::new()
+            .allow_methods(vec![Method::GET, Method::POST, Method::PUT, Method::DELETE])
+            .allow_headers(vec![header::CONTENT_TYPE, header::AUTHORIZATION]),
+    };
 
     let uploads_dir = state.uploads_dir.clone();
 
-    let app = Router::new()
-        // --- Admin Authentication & Setup Protocols ---
+    // Reachable before authentication: login/bootstrap endpoints and public
+    // storefront reads. Every mutating handler in this group extracts
+    // `AuthAdmin` itself, so nothing here is anonymously writable.
+    let public_routes: Router<Arc<AppState>> = Router::new()
+        // --- Admin bootstrap / authentication ---
         .route("/admin/init", get(admin_init))
         .route("/admin/project-type", get(admin_project_type))
         .route("/admin/project-settings", get(admin_project_settings).post(admin_update_project_settings))
@@ -507,22 +705,42 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/register", post(admin_register_user))
         .route("/admin/login", post(admin_login))
         .route("/admin/logout", post(admin_logout))
-        .route("/admin/renew-token", post(admin_renew_token))
         .route("/admin/forgot-password", post(admin_forgot_password))
         .route("/admin/reset-password", post(admin_reset_password))
-        .route("/admin/access-token", post(admin_access_token))
-        .route("/admin/debug-dump", get(admin_debug_dump))
-        .route("/admin/audit-logs", get(admin_audit_logs))
-        // --- SSO & Providers ---
         .route("/admin/providers", get(admin_providers))
         .route("/admin/providers/", get(admin_providers))
         .route("/admin/providers/isSSOLocked", get(admin_providers_is_sso_locked))
         .route("/admin/providers/options", get(admin_providers_options).put(admin_providers_options_update))
-        // --- RBAC & Permissions Check ---
+        .route("/admin/health", get(admin_health))
+        .route("/_health", get(admin_health))
+        // --- i18n: reads are public, writes require an admin extractor ---
+        .route("/i18n/locales", get(i18n_get_locales).post(i18n_create_locale))
+        .route("/i18n/locales/", get(i18n_get_locales).post(i18n_create_locale))
+        .route("/i18n/locales/:id", put(i18n_update_locale).delete(i18n_delete_locale))
+        .route("/api/i18n/locales", get(i18n_get_locales).post(i18n_create_locale))
+        .route("/api/i18n/locales/", get(i18n_get_locales).post(i18n_create_locale))
+        .route("/api/i18n/locales/:id", put(i18n_update_locale).delete(i18n_delete_locale))
+        .route("/i18n/iso-locales", get(i18n_get_iso_locales))
+        .route("/api/i18n/iso-locales", get(i18n_get_iso_locales))
+        // --- Storefront public reads (write verbs extract AuthAdmin) ---
+        .route("/api/:plural/geojson", get(public_get_collection_geojson))
+        .route("/api/:plural", get(public_get_collection).post(public_create_entry))
+        .route("/api/:plural/:id", get(public_get_entry).put(public_update_entry).delete(public_delete_entry))
+        // --- Static media + path-safe on-the-fly resizer ---
+        .route("/uploads/resize/:filename", get(upload_resize_file))
+        .route("/api/media/resize/:filename", get(upload_resize_file))
+        .nest_service("/uploads", ServeDir::new(uploads_dir));
+
+    // Everything else requires a valid admin session. The middleware also
+    // enforces super-admin-only paths (users, roles, tokens, webhooks, CTB
+    // writes, audit/debug).
+    let admin_routes: Router<Arc<AppState>> = Router::new()
+        .route("/admin/renew-token", post(admin_renew_token))
+        .route("/admin/debug-dump", get(admin_debug_dump))
+        .route("/admin/audit-logs", get(admin_audit_logs))
         .route("/admin/permissions/check", post(admin_permissions_check))
         .route("/admin/permissions", get(admin_get_all_permissions))
         .route("/admin/permissions/", get(admin_get_all_permissions))
-        // --- Admin Users & Permissions Management ---
         .route("/admin/users", get(admin_list_users).post(admin_create_user))
         .route("/admin/users/", get(admin_list_users).post(admin_create_user))
         .route("/admin/users/:id", get(admin_get_user).put(admin_update_user).delete(admin_delete_user))
@@ -534,13 +752,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/roles/", get(admin_list_roles).post(admin_create_role))
         .route("/admin/roles/:id", get(admin_get_role).put(admin_update_role).delete(admin_delete_role))
         .route("/admin/roles/:id/permissions", get(admin_get_role_permissions).put(admin_update_role_permissions))
-        // --- Webhooks Management ---
         .route("/admin/webhooks", get(admin_list_webhooks).post(admin_create_webhook))
         .route("/admin/webhooks/", get(admin_list_webhooks).post(admin_create_webhook))
         .route("/admin/webhooks/:id", get(admin_get_webhook).put(admin_update_webhook).delete(admin_delete_webhook))
         .route("/admin/webhooks/batch-delete", post(admin_batch_delete_webhooks))
         .route("/admin/webhooks/:id/trigger", post(admin_trigger_webhook))
-        // --- API & Admin Tokens ---
         .route("/admin/api-tokens", get(admin_list_api_tokens).post(admin_create_api_token))
         .route("/admin/api-tokens/", get(admin_list_api_tokens).post(admin_create_api_token))
         .route("/admin/api-tokens/:id", get(admin_get_api_token).put(admin_update_api_token).delete(admin_delete_api_token))
@@ -549,7 +765,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/admin-tokens/", get(admin_list_admin_tokens).post(admin_create_admin_token))
         .route("/admin/admin-tokens/:id", get(admin_get_admin_token).put(admin_update_admin_token).delete(admin_delete_admin_token))
         .route("/admin/admin-tokens/:id/regenerate", post(admin_regenerate_admin_token))
-        // --- Transfer Tokens ---
         .route("/admin/transfer/tokens", get(admin_list_transfer_tokens).post(admin_create_transfer_token))
         .route("/admin/transfer/tokens/", get(admin_list_transfer_tokens).post(admin_create_transfer_token))
         .route("/admin/transfer/tokens/:id", get(admin_get_transfer_token).put(admin_update_transfer_token).delete(admin_delete_transfer_token))
@@ -558,14 +773,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/transfer-tokens/", get(admin_list_transfer_tokens).post(admin_create_transfer_token))
         .route("/admin/transfer-tokens/:id", get(admin_get_transfer_token).put(admin_update_transfer_token).delete(admin_delete_transfer_token))
         .route("/admin/transfer-tokens/:id/regenerate", post(admin_regenerate_transfer_token))
-        // --- Homepage & Widgets ---
         .route("/admin/homepage/key-statistics", get(admin_homepage_key_statistics))
         .route("/admin/homepage/recent-documents", get(admin_homepage_recent_documents))
         .route("/admin/homepage/count-documents", get(admin_homepage_count_documents))
         .route("/admin/homepage/layout", get(admin_homepage_get_layout).put(admin_homepage_update_layout))
-        // --- Content Manager Homepage Count ---
         .route("/content-manager/homepage/count-documents", get(content_manager_count_documents))
-        // --- Upload & Media Library ---
+        .route("/content-manager/homepage/recent-documents", get(admin_homepage_recent_documents))
+        .route("/content-manager/homepage/recent-documents/", get(admin_homepage_recent_documents))
         .route("/upload/settings", get(upload_get_settings).put(upload_update_settings))
         .route("/upload/configuration", get(upload_get_configuration))
         .route("/upload/folders", get(upload_get_folders))
@@ -574,11 +788,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/upload/files/", get(upload_list_files))
         .route("/upload/files/:id", get(upload_get_file).delete(upload_delete_file))
         .route("/upload", post(upload_file))
-        // --- i18n Locales ---
-        .route("/i18n/locales", get(i18n_get_locales).post(i18n_create_locale))
-        .route("/i18n/locales/", get(i18n_get_locales).post(i18n_create_locale))
-        .route("/i18n/iso-locales", get(i18n_get_iso_locales))
-        // --- Content-Type Builder Endpoints ---
         .route("/content-type-builder/schema", get(get_all_schemas))
         .route("/content-type-builder/reserved-names", get(get_reserved_names))
         .route("/content-type-builder/content-types", post(create_or_update_content_type))
@@ -587,7 +796,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/content-type-builder/components/:uid", get(ctb_get_component_by_uid))
         .route("/content-type-builder/update-schema", post(update_schema_batch))
         .route("/content-type-builder/update-schema-status", get(get_update_schema_status))
-        // --- Content Manager Endpoints ---
         .route("/content-manager/init", get(content_manager_init))
         .route("/content-manager/uid/generate", post(content_manager_uid_generate))
         .route("/content-manager/uid/check-availability", post(content_manager_uid_check_availability))
@@ -601,6 +809,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/content-manager/content-types/:uid/configuration", get(get_content_type_configuration).put(update_content_type_configuration))
         .route("/content-manager/collection-types/:uid", get(get_entries).post(create_entry))
         .route("/content-manager/collection-types/:uid/:id", get(get_entry).put(update_entry).delete(delete_entry))
+        .route("/content-manager/collection-types/:uid/:id/presence", get(get_active_editors).post(register_active_editor).delete(remove_active_editor))
         .route("/content-manager/collection-types/:uid/:id/actions/countDraftRelations", get(content_manager_count_draft_relations))
         .route("/content-manager/collection-types/:uid/actions/countDraftRelations", get(content_manager_count_draft_relations))
         .route("/content-manager/single-types/:model/actions/countDraftRelations", get(content_manager_count_draft_relations))
@@ -612,25 +821,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/content-manager/single-types/:model", get(get_single_type).put(update_single_type))
         .route("/content-manager/preview/url/:content_type", get(content_manager_preview_url))
         .route("/content-manager/preview/script", get(get_preview_script))
-        // --- Content Revisions & Versioning ---
         .route("/content-manager/collection-types/:uid/:id/revisions", get(get_entry_revisions))
         .route("/content-manager/collection-types/:uid/:id/actions/restore/:rev_id", post(restore_entry_revision))
         .route("/content-manager/documents/:uid/:id/revisions", get(get_entry_revisions))
         .route("/content-manager/documents/:uid/:id/actions/restore/:rev_id", post(restore_entry_revision))
-        // --- System Health & Runtime Metrics ---
-        .route("/admin/health", get(admin_health))
-        .route("/_health", get(admin_health))
-        // --- On-the-fly Image Resizer Worker ---
-        .route("/uploads/resize/:filename", get(upload_resize_file))
-        .route("/api/media/resize/:filename", get(upload_resize_file))
-        // --- GeoJSON Map Endpoints ---
-        .route("/api/:plural/geojson", get(public_get_collection_geojson))
         .route("/content-manager/collection-types/:uid/geojson", get(content_manager_get_collection_geojson))
-        // --- Storefront Public High-Speed API ---
-        .route("/api/:plural", get(public_get_collection).post(public_create_entry))
-        .route("/api/:plural/:id", get(public_get_entry).put(public_update_entry).delete(public_delete_entry))
-        .nest_service("/uploads", ServeDir::new(uploads_dir))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_admin));
+
+    let app = Router::new()
+        .merge(public_routes)
+        .merge(admin_routes)
         .layer(cors)
+        .layer(DefaultBodyLimit::max(25 * 1024 * 1024))
         .with_state(state);
 
     let port = 8088;
@@ -680,7 +882,7 @@ async fn admin_project_settings() -> impl IntoResponse {
     }))
 }
 
-async fn admin_update_project_settings() -> impl IntoResponse {
+async fn admin_update_project_settings(_auth: AuthAdmin) -> impl IntoResponse {
     Json(json!({
         "menuLogo": { "url": "/logo-menu.png" },
         "authLogo": { "url": "/logo.png" }
@@ -801,7 +1003,7 @@ async fn admin_providers_options() -> impl IntoResponse {
     }))
 }
 
-async fn admin_providers_options_update() -> impl IntoResponse {
+async fn admin_providers_options_update(_auth: AuthAdmin) -> impl IntoResponse {
     Json(json!({
         "data": {
             "autoRegister": false,
@@ -810,16 +1012,40 @@ async fn admin_providers_options_update() -> impl IntoResponse {
     }))
 }
 
+/// Permissions an editor/author may exercise. Admin, token, webhook and
+/// content-type-builder write actions are reserved for super admins.
+fn editor_allowed(action: &str) -> bool {
+    action.starts_with("plugin::content-manager")
+        || action.starts_with("plugin::upload")
+        || action.starts_with("plugin::i18n")
+        || action == "plugin::content-type-builder.read"
+}
+
 async fn admin_permissions_check(
+    auth: AuthAdmin,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
-    let count = payload
+    let is_super = is_super_admin(&auth.0);
+    let entries = payload
         .get("permissions")
         .and_then(|p| p.as_array())
-        .map(|arr| arr.len())
-        .unwrap_or(1);
+        .cloned()
+        .unwrap_or_default();
 
-    let results: Vec<bool> = (0..count).map(|_| true).collect();
+    let results: Vec<bool> = entries
+        .iter()
+        .map(|entry| {
+            if is_super {
+                return true;
+            }
+            let action = entry
+                .as_str()
+                .or_else(|| entry.get("action").and_then(|a| a.as_str()))
+                .unwrap_or("");
+            editor_allowed(action)
+        })
+        .collect();
+
     Json(json!({ "data": results }))
 }
 
@@ -840,10 +1066,6 @@ async fn admin_forgot_password() -> impl IntoResponse {
 
 async fn admin_reset_password() -> impl IntoResponse {
     Json(json!({ "data": "ok" }))
-}
-
-async fn admin_access_token() -> impl IntoResponse {
-    Json(json!({ "data": { "token": "matin-cms-jwt-token-admin" } }))
 }
 
 async fn admin_audit_logs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -896,6 +1118,36 @@ async fn admin_register_admin(
             }
         }))).into_response();
     }
+    if raw_pass.len() < 10 {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": {
+                "status": 400,
+                "name": "ValidationError",
+                "message": "Password must be at least 10 characters"
+            }
+        }))).into_response();
+    }
+
+    // Registration is a first-run bootstrap only: it requires an explicit
+    // one-time token and is disabled as soon as any admin exists.
+    if !state.admins.read().await.is_empty() {
+        return (StatusCode::FORBIDDEN, Json(json!({
+            "error": {
+                "status": 403,
+                "name": "ForbiddenError",
+                "message": "Registration is disabled once an administrator exists"
+            }
+        }))).into_response();
+    }
+    if !registration_token_valid(payload._registration_token.as_deref()) {
+        return (StatusCode::FORBIDDEN, Json(json!({
+            "error": {
+                "status": 403,
+                "name": "ForbiddenError",
+                "message": "A valid CMS_REGISTRATION_TOKEN is required"
+            }
+        }))).into_response();
+    }
 
     let firstname = payload.firstname
         .or_else(|| payload.user_info.as_ref().and_then(|u| u.firstname.clone()))
@@ -906,10 +1158,36 @@ async fn admin_register_admin(
         .unwrap_or_default();
 
     let mut admins = state.admins.write().await;
+    // Re-check under the write lock to close the concurrent first-admin race.
+    if !admins.is_empty() {
+        return (StatusCode::FORBIDDEN, Json(json!({
+            "error": {
+                "status": 403,
+                "name": "ForbiddenError",
+                "message": "Registration is disabled once an administrator exists"
+            }
+        }))).into_response();
+    }
+    if admins.iter().any(|a| a.email.eq_ignore_ascii_case(&email)) {
+        return (StatusCode::CONFLICT, Json(json!({
+            "error": {
+                "status": 409,
+                "name": "ValidationError",
+                "message": "An account with this email already exists"
+            }
+        }))).into_response();
+    }
     let next_id = (admins.len() as u64) + 1;
     let doc_id = uuid::Uuid::new_v4().to_string();
 
-    let hashed_pass = auth::hash_password(&raw_pass).unwrap_or(raw_pass);
+    let hashed_pass = match auth::hash_password(&raw_pass) {
+        Ok(hash) => hash,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": { "status": 500, "name": "InternalServerError", "message": "Could not store credentials" }
+            }))).into_response();
+        }
+    };
 
     let user = AdminUser {
         id: next_id,
@@ -937,10 +1215,23 @@ async fn admin_register_admin(
     let _ = state.save_admins().await;
     info!("🎉 New administrator account registered: {}", user.email);
 
-    let token = auth::create_jwt(&doc_id, next_id, &user.email, "strapi-super-admin", &state.jwt_secret, 7 * 24 * 3600)
-        .unwrap_or_else(|_| "matin-cms-jwt-token-admin".to_string());
+    let token = match auth::create_jwt(
+        &doc_id,
+        next_id,
+        &user.email,
+        "strapi-super-admin",
+        &state.jwt_secret,
+        ADMIN_JWT_TTL_SECS,
+    ) {
+        Ok(token) => token,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": { "status": 500, "name": "InternalServerError", "message": "Could not create session" }
+            }))).into_response();
+        }
+    };
 
-    let cookie_header = format!("jwtToken={}; Path=/; Max-Age=604800; SameSite=Lax", token);
+    let cookie_header = session_cookie(&token, ADMIN_JWT_TTL_SECS);
 
     (StatusCode::CREATED, [(header::SET_COOKIE, cookie_header)], Json(json!({
         "data": {
@@ -950,78 +1241,14 @@ async fn admin_register_admin(
     }))).into_response()
 }
 
-async fn admin_register_user(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<RegisterAdminPayload>,
-) -> impl IntoResponse {
-    let email = payload.email
-        .or_else(|| payload.user_info.as_ref().and_then(|u| u.email.clone()))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-
-    let raw_pass = payload.password
-        .or_else(|| payload.user_info.as_ref().and_then(|u| u.password.clone()))
-        .unwrap_or_default();
-
-    if email.is_empty() || raw_pass.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({
-            "error": {
-                "status": 400,
-                "name": "ValidationError",
-                "message": "Email and password are required"
-            }
-        }))).into_response();
-    }
-
-    let firstname = payload.firstname
-        .or_else(|| payload.user_info.as_ref().and_then(|u| u.firstname.clone()))
-        .unwrap_or_else(|| "User".to_string());
-
-    let lastname = payload.lastname
-        .or_else(|| payload.user_info.as_ref().and_then(|u| u.lastname.clone()))
-        .unwrap_or_default();
-
-    let mut admins = state.admins.write().await;
-    let next_id = (admins.len() as u64) + 1;
-    let doc_id = uuid::Uuid::new_v4().to_string();
-
-    let hashed_pass = auth::hash_password(&raw_pass).unwrap_or(raw_pass);
-
-    let user = AdminUser {
-        id: next_id,
-        document_id: doc_id.clone(),
-        firstname,
-        lastname,
-        username: email.clone(),
-        email: email.clone(),
-        is_active: true,
-        blocked: false,
-        prefered_language: Some("en".to_string()),
-        roles: vec![AdminRole {
-            id: 2,
-            name: "Editor".to_string(),
-            code: "strapi-editor".to_string(),
-            description: "Editor".to_string(),
-            users_count: 1,
-        }],
-        password_hash: hashed_pass,
-    };
-
-    let _ = state.db.upsert_admin(&user).await;
-    admins.push(user.clone());
-    drop(admins);
-    let _ = state.save_admins().await;
-
-    let token = auth::create_jwt(&doc_id, next_id, &user.email, "strapi-editor", &state.jwt_secret, 7 * 24 * 3600)
-        .unwrap_or_else(|_| "matin-cms-jwt-token-user".to_string());
-
-    let cookie_header = format!("jwtToken={}; Path=/; Max-Age=604800; SameSite=Lax", token);
-
-    (StatusCode::CREATED, [(header::SET_COOKIE, cookie_header)], Json(json!({
-        "data": {
-            "token": token,
-            "user": user
+async fn admin_register_user() -> impl IntoResponse {
+    // Public editor self-registration is permanently disabled. Super admins
+    // create accounts through the authenticated /admin/users API instead.
+    (StatusCode::FORBIDDEN, Json(json!({
+        "error": {
+            "status": 403,
+            "name": "ForbiddenError",
+            "message": "Self-registration is disabled; ask a super admin to create your account"
         }
     }))).into_response()
 }
@@ -1030,18 +1257,20 @@ async fn admin_login(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
-    let admins = state.admins.read().await;
-    if admins.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({
-            "error": {
-                "status": 400,
-                "name": "ValidationError",
-                "message": "No admin user registered yet. Please complete setup wizard."
-            }
-        }))).into_response();
+    {
+        let admins = state.admins.read().await;
+        if admins.is_empty() {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": {
+                    "status": 400,
+                    "name": "ValidationError",
+                    "message": "No admin user registered yet. Configure CMS_SEED_ADMIN_PASSWORD or bootstrap with CMS_REGISTRATION_TOKEN."
+                }
+            }))).into_response();
+        }
     }
 
-    let input_email = payload.get("email").and_then(|e| e.as_str()).unwrap_or("").trim();
+    let input_email = payload.get("email").and_then(|e| e.as_str()).unwrap_or("").trim().to_string();
     let input_pass = payload.get("password").and_then(|p| p.as_str()).unwrap_or("");
 
     if input_email.is_empty() || input_pass.is_empty() {
@@ -1054,10 +1283,29 @@ async fn admin_login(
         }))).into_response();
     }
 
-    let matched = admins.iter().find(|u| u.email.eq_ignore_ascii_case(input_email));
-    let user = match matched {
+    let email_key = input_email.to_ascii_lowercase();
+    if login_blocked(&state, &email_key).await {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({
+            "error": {
+                "status": 429,
+                "name": "TooManyRequestsError",
+                "message": "Too many failed login attempts; try again later"
+            }
+        }))).into_response();
+    }
+
+    let found: Option<AdminUser> = {
+        let admins = state.admins.read().await;
+        admins
+            .iter()
+            .find(|u| u.email.eq_ignore_ascii_case(&input_email))
+            .cloned()
+    };
+
+    let user = match found {
         Some(u) => {
             if !auth::verify_password(input_pass, &u.password_hash) {
+                record_login_failure(&state, &email_key).await;
                 return (StatusCode::BAD_REQUEST, Json(json!({
                     "error": {
                         "status": 400,
@@ -1075,9 +1323,10 @@ async fn admin_login(
                     }
                 }))).into_response();
             }
-            u.clone()
+            u
         }
         None => {
+            record_login_failure(&state, &email_key).await;
             return (StatusCode::BAD_REQUEST, Json(json!({
                 "error": {
                     "status": 400,
@@ -1088,15 +1337,24 @@ async fn admin_login(
         }
     };
 
-    let role_code = user.roles.first().map(|r| r.code.as_str()).unwrap_or("strapi-super-admin");
-    let token = auth::create_jwt(
+    state.login_failures.write().await.remove(&email_key);
+
+    let role_code = user.roles.first().map(|r| r.code.as_str()).unwrap_or("strapi-editor");
+    let token = match auth::create_jwt(
         &user.document_id,
         user.id,
         &user.email,
         role_code,
         &state.jwt_secret,
-        7 * 24 * 3600,
-    ).unwrap_or_else(|_| "matin-cms-jwt-token-admin".to_string());
+        ADMIN_JWT_TTL_SECS,
+    ) {
+        Ok(token) => token,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": { "status": 500, "name": "InternalServerError", "message": "Could not create session" }
+            }))).into_response();
+        }
+    };
 
     // Record audit
     let _ = state.db.insert_audit_log(&AuditLogEntry {
@@ -1111,7 +1369,7 @@ async fn admin_login(
         created_at: chrono::Utc::now().to_rfc3339(),
     }).await;
 
-    let cookie_header = format!("jwtToken={}; Path=/; Max-Age=604800; SameSite=Lax", token);
+    let cookie_header = session_cookie(&token, ADMIN_JWT_TTL_SECS);
 
     (StatusCode::OK, [(header::SET_COOKIE, cookie_header)], Json(json!({
         "data": {
@@ -1121,26 +1379,43 @@ async fn admin_login(
     }))).into_response()
 }
 
-async fn admin_renew_token(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let admins = state.admins.read().await;
-    let user = admins.first().cloned();
-    let token = if let Some(u) = user {
-        let role = u.roles.first().map(|r| r.code.as_str()).unwrap_or("strapi-super-admin");
-        auth::create_jwt(&u.document_id, u.id, &u.email, role, &state.jwt_secret, 7 * 24 * 3600)
-            .unwrap_or_else(|_| "matin-cms-jwt-token-admin".to_string())
-    } else {
-        "matin-cms-jwt-token-admin".to_string()
+async fn admin_renew_token(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthAdmin,
+) -> impl IntoResponse {
+    let user = auth_user.0;
+    let role = user.roles.first().map(|r| r.code.as_str()).unwrap_or("strapi-editor");
+    let token = match auth::create_jwt(
+        &user.document_id,
+        user.id,
+        &user.email,
+        role,
+        &state.jwt_secret,
+        ADMIN_JWT_TTL_SECS,
+    ) {
+        Ok(token) => token,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": { "status": 500, "name": "InternalServerError", "message": "Could not renew session" }
+            }))).into_response();
+        }
     };
 
-    Json(json!({
-        "data": {
-            "token": token
-        }
-    }))
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, session_cookie(&token, ADMIN_JWT_TTL_SECS))],
+        Json(json!({ "data": { "token": token } })),
+    )
+        .into_response()
 }
 
 async fn admin_logout() -> impl IntoResponse {
-    Json(json!({ "data": {} }))
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, clear_session_cookie())],
+        Json(json!({ "data": {} })),
+    )
+        .into_response()
 }
 
 async fn admin_users_me(
@@ -1154,10 +1429,45 @@ async fn admin_users_me(
 
 async fn admin_users_me_update(
     State(state): State<Arc<AppState>>,
+    auth_user: AuthAdmin,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
     let mut admins = state.admins.write().await;
-    if let Some(user) = admins.first_mut() {
+    let current_id = auth_user.0.id;
+
+    if let Some(email) = payload.get("email").and_then(|v| v.as_str()) {
+        if admins
+            .iter()
+            .any(|u| u.id != current_id && u.email.eq_ignore_ascii_case(email))
+        {
+            return (StatusCode::CONFLICT, Json(json!({
+                "error": { "status": 409, "name": "ValidationError", "message": "Email already in use" }
+            }))).into_response();
+        }
+    }
+
+    let new_password = payload
+        .get("password")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.is_empty());
+    let new_hash = match new_password {
+        Some(password) if password.len() < 10 => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": { "status": 400, "name": "ValidationError", "message": "Password must be at least 10 characters" }
+            }))).into_response();
+        }
+        Some(password) => match auth::hash_password(password) {
+            Ok(hash) => Some(hash),
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                    "error": { "status": 500, "name": "InternalServerError", "message": "Could not store credentials" }
+                }))).into_response();
+            }
+        },
+        None => None,
+    };
+
+    if let Some(user) = admins.iter_mut().find(|u| u.id == current_id) {
         if let Some(fname) = payload.get("firstname").and_then(|v| v.as_str()) {
             user.firstname = fname.to_string();
         }
@@ -1168,30 +1478,26 @@ async fn admin_users_me_update(
             user.email = email.to_string();
             user.username = email.to_string();
         }
+        if let Some(hash) = new_hash {
+            user.password_hash = hash;
+        }
         let updated = user.clone();
         let _ = state.db.upsert_admin(&updated).await;
         drop(admins);
         let _ = state.save_admins().await;
-        return Json(json!({ "data": updated }));
+        return (StatusCode::OK, Json(json!({ "data": updated }))).into_response();
     }
 
-    Json(json!({
-        "data": {
-            "id": 1,
-            "documentId": "matin-cms-admin-01",
-            "firstname": "Admin",
-            "lastname": "Superuser",
-            "username": "admin",
-            "email": "admin@pixelstack.io",
-            "isActive": true,
-            "blocked": false,
-            "preferedLanguage": "en",
-            "roles": [{ "id": 1, "name": "Super Admin", "code": "strapi-super-admin" }]
-        }
-    }))
+    (StatusCode::NOT_FOUND, Json(json!({
+        "error": { "status": 404, "name": "NotFoundError", "message": "Authenticated admin no longer exists" }
+    }))).into_response()
 }
 
-async fn admin_users_me_permissions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn admin_users_me_permissions(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthAdmin,
+) -> impl IntoResponse {
+    let is_super = is_super_admin(&auth_user.0);
     let actions = vec![
         "admin::roles.create",
         "admin::roles.update",
@@ -1250,6 +1556,7 @@ async fn admin_users_me_permissions(State(state): State<Arc<AppState>>) -> impl 
 
     let mut permissions: Vec<Value> = actions
         .into_iter()
+        .filter(|action| is_super || editor_allowed(action))
         .enumerate()
         .map(|(idx, act)| {
             json!({
@@ -1264,6 +1571,10 @@ async fn admin_users_me_permissions(State(state): State<Arc<AppState>>) -> impl 
 
     // Populate explicit permissions for all registered collection types
     let schemas = state.schemas.read().await;
+    let locale_codes: Vec<String> = {
+        let locs = state.locales.read().await;
+        locs.iter().map(|l| l.code.clone()).collect()
+    };
     let mut id_counter = (permissions.len() as u64) + 1;
     let cm_actions = [
         "plugin::content-manager.explorer.read",
@@ -1284,7 +1595,7 @@ async fn admin_users_me_permissions(State(state): State<Arc<AppState>>) -> impl 
                 "subject": uid,
                 "properties": {
                     "fields": field_names,
-                    "locales": ["en"]
+                    "locales": locale_codes
                 },
                 "conditions": []
             }));
@@ -1323,30 +1634,85 @@ async fn admin_create_user(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
-    let mut admins = state.admins.write().await;
-    let next_id = (admins.len() as u64) + 1;
     let fname = payload.get("firstname").and_then(|v| v.as_str()).unwrap_or("User");
     let lname = payload.get("lastname").and_then(|v| v.as_str()).unwrap_or("");
-    let email = payload.get("email").and_then(|v| v.as_str()).unwrap_or("user@pixelstack.io");
+    let email = payload
+        .get("email")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let password = payload.get("password").and_then(|v| v.as_str()).unwrap_or("");
+
+    if email.is_empty() || password.len() < 10 {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": {
+                "status": 400,
+                "name": "ValidationError",
+                "message": "A valid email and a password of at least 10 characters are required"
+            }
+        }))).into_response();
+    }
+
+    // Only a super admin reaches this endpoint (enforced by middleware), so an
+    // explicit super-admin grant is allowed; otherwise the new user is an editor.
+    let wants_super = payload
+        .get("roles")
+        .and_then(|v| v.as_array())
+        .map(|roles| {
+            roles.iter().any(|r| {
+                r.as_str() == Some("strapi-super-admin") || r.as_u64() == Some(1)
+            })
+        })
+        .unwrap_or(false);
+
+    let password_hash = match auth::hash_password(password) {
+        Ok(hash) => hash,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                "error": { "status": 500, "name": "InternalServerError", "message": "Could not store credentials" }
+            }))).into_response();
+        }
+    };
+
+    let mut admins = state.admins.write().await;
+    if admins.iter().any(|a| a.email.eq_ignore_ascii_case(&email)) {
+        return (StatusCode::CONFLICT, Json(json!({
+            "error": { "status": 409, "name": "ValidationError", "message": "An account with this email already exists" }
+        }))).into_response();
+    }
+
+    let next_id = admins.iter().map(|u| u.id).max().unwrap_or(0) + 1;
+    let role = if wants_super {
+        AdminRole {
+            id: 1,
+            name: "Super Admin".to_string(),
+            code: "strapi-super-admin".to_string(),
+            description: "Super Admin".to_string(),
+            users_count: 1,
+        }
+    } else {
+        AdminRole {
+            id: 2,
+            name: "Editor".to_string(),
+            code: "strapi-editor".to_string(),
+            description: "Editor".to_string(),
+            users_count: 1,
+        }
+    };
 
     let new_user = AdminUser {
         id: next_id,
         document_id: uuid::Uuid::new_v4().to_string(),
         firstname: fname.to_string(),
         lastname: lname.to_string(),
-        username: email.to_string(),
-        email: email.to_string(),
+        username: email.clone(),
+        email,
         is_active: true,
         blocked: false,
         prefered_language: Some("en".to_string()),
-        roles: vec![AdminRole {
-            id: 2,
-            name: "Editor".to_string(),
-            code: "strapi-editor".to_string(),
-            description: "Editor".to_string(),
-            users_count: 1,
-        }],
-        password_hash: auth::hash_password("Password123!").unwrap_or_default(),
+        roles: vec![role],
+        password_hash,
     };
 
     let _ = state.db.upsert_admin(&new_user).await;
@@ -1354,7 +1720,7 @@ async fn admin_create_user(
     drop(admins);
     let _ = state.save_admins().await;
 
-    (StatusCode::CREATED, Json(json!({ "data": new_user })))
+    (StatusCode::CREATED, Json(json!({ "data": new_user }))).into_response()
 }
 
 async fn admin_get_user(
@@ -1373,7 +1739,40 @@ async fn admin_update_user(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
+    let new_password = payload
+        .get("password")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.is_empty());
+    let new_hash = match new_password {
+        Some(password) if password.len() < 10 => {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "error": { "status": 400, "name": "ValidationError", "message": "Password must be at least 10 characters" }
+            }))).into_response();
+        }
+        Some(password) => match auth::hash_password(password) {
+            Ok(hash) => Some(hash),
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
+                    "error": { "status": 500, "name": "InternalServerError", "message": "Could not store credentials" }
+                }))).into_response();
+            }
+        },
+        None => None,
+    };
+
     let mut admins = state.admins.write().await;
+
+    if let Some(email) = payload.get("email").and_then(|v| v.as_str()) {
+        if admins.iter().any(|u| {
+            u.id.to_string() != id && u.document_id != id && u.email.eq_ignore_ascii_case(email)
+        }) {
+            return (StatusCode::CONFLICT, Json(json!({
+                "error": { "status": 409, "name": "ValidationError", "message": "Email already in use" }
+            }))).into_response();
+        }
+    }
+
+    let roles_snapshot = state.roles.read().await.clone();
     if let Some(user) = admins.iter_mut().find(|u| u.id.to_string() == id || u.document_id == id) {
         if let Some(fname) = payload.get("firstname").and_then(|v| v.as_str()) {
             user.firstname = fname.to_string();
@@ -1381,19 +1780,73 @@ async fn admin_update_user(
         if let Some(lname) = payload.get("lastname").and_then(|v| v.as_str()) {
             user.lastname = lname.to_string();
         }
+        if let Some(email) = payload.get("email").and_then(|v| v.as_str()) {
+            user.email = email.to_string();
+            user.username = email.to_string();
+        }
+        if let Some(blocked) = payload.get("blocked").and_then(|v| v.as_bool()) {
+            user.blocked = blocked;
+        }
+        if let Some(active) = payload
+            .get("isActive")
+            .or_else(|| payload.get("is_active"))
+            .and_then(|v| v.as_bool())
+        {
+            user.is_active = active;
+        }
+        if let Some(hash) = new_hash {
+            user.password_hash = hash;
+        }
+        if let Some(roles_val) = payload.get("roles").and_then(|v| v.as_array()) {
+            let mut next_roles = Vec::new();
+            for role_ref in roles_val {
+                let found = if let Some(code) = role_ref.as_str() {
+                    roles_snapshot.iter().find(|r| r.code == code)
+                } else if let Some(role_id) = role_ref.as_u64() {
+                    roles_snapshot.iter().find(|r| r.id == role_id)
+                } else {
+                    None
+                };
+                if let Some(role) = found {
+                    next_roles.push(role.clone());
+                }
+            }
+            if !next_roles.is_empty() {
+                user.roles = next_roles;
+            }
+        }
         let updated = user.clone();
         let _ = state.db.upsert_admin(&updated).await;
         drop(admins);
         let _ = state.save_admins().await;
-        return (StatusCode::OK, Json(json!({ "data": updated })));
+        return (StatusCode::OK, Json(json!({ "data": updated }))).into_response();
     }
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" })))
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response()
 }
 
 async fn admin_delete_user(
     Path(id): Path<String>,
     State(state): State<Arc<AppState>>,
+    auth_user: AuthAdmin,
 ) -> impl IntoResponse {
+    {
+        let admins = state.admins.read().await;
+        if let Some(target) = admins.iter().find(|u| u.id.to_string() == id || u.document_id == id) {
+            if target.id == auth_user.0.id {
+                return (StatusCode::BAD_REQUEST, Json(json!({
+                    "error": { "status": 400, "name": "ValidationError", "message": "You cannot delete your own account" }
+                }))).into_response();
+            }
+            if is_super_admin(target)
+                && admins.iter().filter(|u| is_super_admin(u)).count() <= 1
+            {
+                return (StatusCode::BAD_REQUEST, Json(json!({
+                    "error": { "status": 400, "name": "ValidationError", "message": "Cannot delete the last super admin" }
+                }))).into_response();
+            }
+        }
+    }
+
     let mut admins = state.admins.write().await;
     let before = admins.len();
     if let Some(u) = admins.iter().find(|u| u.id.to_string() == id || u.document_id == id) {
@@ -1403,13 +1856,14 @@ async fn admin_delete_user(
     if admins.len() != before {
         drop(admins);
         let _ = state.save_admins().await;
-        return (StatusCode::OK, Json(json!({ "data": { "id": id } })));
+        return (StatusCode::OK, Json(json!({ "data": { "id": id } }))).into_response();
     }
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" })))
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "User not found" }))).into_response()
 }
 
 async fn admin_batch_delete_users(
     State(state): State<Arc<AppState>>,
+    auth_user: AuthAdmin,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
     let ids = payload.get("ids").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -1424,13 +1878,24 @@ async fn admin_batch_delete_users(
     }).collect();
 
     let mut admins = state.admins.write().await;
+    let super_count = admins.iter().filter(|u| is_super_admin(u)).count();
     let before = admins.len();
+    let mut deletable: Vec<u64> = Vec::new();
     for id_str in &id_strings {
         if let Some(u) = admins.iter().find(|u| u.id.to_string() == *id_str || u.document_id == *id_str) {
-            let _ = state.db.delete_admin(u.id).await;
+            if u.id == auth_user.0.id {
+                continue;
+            }
+            if is_super_admin(u) && super_count <= 1 {
+                continue;
+            }
+            deletable.push(u.id);
         }
     }
-    admins.retain(|u| !id_strings.contains(&u.id.to_string()) && !id_strings.contains(&u.document_id));
+    for admin_id in &deletable {
+        let _ = state.db.delete_admin(*admin_id).await;
+    }
+    admins.retain(|u| !deletable.contains(&u.id));
     let deleted_count = before - admins.len();
     drop(admins);
     let _ = state.save_admins().await;
@@ -1542,6 +2007,12 @@ async fn admin_create_webhook(
     let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("Webhook").to_string();
     let url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
+    if let Err(e) = webhook::validate_url(&url).await {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": { "status": 400, "name": "ValidationError", "message": e.to_string() }
+        })));
+    }
+
     let mut headers = HashMap::new();
     if let Some(h) = payload.get("headers").and_then(|v| v.as_object()) {
         for (k, v) in h {
@@ -1600,6 +2071,11 @@ async fn admin_update_webhook(
             wh.name = n.to_string();
         }
         if let Some(u) = payload.get("url").and_then(|v| v.as_str()) {
+            if let Err(e) = webhook::validate_url(u).await {
+                return (StatusCode::BAD_REQUEST, Json(json!({
+                    "error": { "status": 400, "name": "ValidationError", "message": e.to_string() }
+                })));
+            }
             wh.url = u.to_string();
         }
         let updated = wh.clone();
@@ -1633,14 +2109,15 @@ async fn admin_trigger_webhook(
 ) -> impl IntoResponse {
     let webhooks = state.webhooks.read().await;
     if let Some(wh) = webhooks.iter().find(|w| w.id == id) {
-        let (_status, body, elapsed) = match state.webhook_dispatcher.trigger_test(wh).await {
-            Ok((s, b, e)) => (s, b, e),
-            Err(_) => (200, "OK".to_string(), 10),
+        let (status_code, elapsed) = match state.webhook_dispatcher.trigger_test(wh).await {
+            Ok((status, _body, elapsed)) => (status, elapsed),
+            Err(_) => (StatusCode::BAD_GATEWAY.as_u16(), 0),
         };
+        // Never reflect the target's response body: it may contain internal data.
         return (StatusCode::OK, Json(json!({
             "data": {
-                "statusCode": 200,
-                "message": body,
+                "statusCode": status_code,
+                "message": if status_code < 400 { "Webhook delivered" } else { "Webhook delivery failed" },
                 "time": elapsed
             }
         }))).into_response();
@@ -1652,9 +2129,19 @@ async fn admin_trigger_webhook(
 // API, ADMIN & TRANSFER TOKENS
 // ========================
 
+fn redact_token(token: &ApiToken) -> Value {
+    let mut val = serde_json::to_value(token).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        let masked: String = token.access_key.chars().take(8).collect::<String>() + "…";
+        obj.insert("accessKey".to_string(), json!(masked));
+    }
+    val
+}
+
 async fn admin_list_api_tokens(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let tokens = state.api_tokens.read().await;
-    Json(json!({ "data": *tokens }))
+    let list: Vec<Value> = tokens.iter().map(redact_token).collect();
+    Json(json!({ "data": list }))
 }
 
 async fn admin_create_api_token(
@@ -1702,7 +2189,7 @@ async fn admin_get_api_token(
 ) -> impl IntoResponse {
     let tokens = state.api_tokens.read().await;
     if let Some(t) = tokens.iter().find(|t| t.id == id) {
-        return (StatusCode::OK, Json(json!({ "data": t })));
+        return (StatusCode::OK, Json(json!({ "data": redact_token(t) })));
     }
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Token not found" })))
 }
@@ -1766,7 +2253,8 @@ async fn admin_regenerate_api_token(
 
 async fn admin_list_admin_tokens(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let tokens = state.admin_tokens.read().await;
-    Json(json!({ "data": *tokens }))
+    let list: Vec<Value> = tokens.iter().map(redact_token).collect();
+    Json(json!({ "data": list }))
 }
 
 async fn admin_create_admin_token(
@@ -1814,7 +2302,7 @@ async fn admin_get_admin_token(
 ) -> impl IntoResponse {
     let tokens = state.admin_tokens.read().await;
     if let Some(t) = tokens.iter().find(|t| t.id == id) {
-        return (StatusCode::OK, Json(json!({ "data": t })));
+        return (StatusCode::OK, Json(json!({ "data": redact_token(t) })));
     }
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Token not found" })))
 }
@@ -1875,7 +2363,8 @@ async fn admin_regenerate_admin_token(
 
 async fn admin_list_transfer_tokens(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let tokens = state.transfer_tokens.read().await;
-    Json(json!({ "data": *tokens }))
+    let list: Vec<Value> = tokens.iter().map(redact_token).collect();
+    Json(json!({ "data": list }))
 }
 
 async fn admin_create_transfer_token(
@@ -1922,7 +2411,7 @@ async fn admin_get_transfer_token(
 ) -> impl IntoResponse {
     let tokens = state.transfer_tokens.read().await;
     if let Some(t) = tokens.iter().find(|t| t.id == id) {
-        return (StatusCode::OK, Json(json!({ "data": t })));
+        return (StatusCode::OK, Json(json!({ "data": redact_token(t) })));
     }
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Token not found" })))
 }
@@ -2092,9 +2581,13 @@ async fn upload_list_files(
 ) -> impl IntoResponse {
     let media_list = state.media_assets.read().await;
     let total = media_list.len();
-    let page: usize = params.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
-    let page_size: usize = params.get("pageSize").and_then(|p| p.parse().ok()).unwrap_or(25);
-    let start = (page - 1) * page_size;
+    let page: usize = params.get("page").and_then(|p| p.parse().ok()).unwrap_or(1).max(1);
+    let page_size: usize = params
+        .get("pageSize")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(25)
+        .clamp(1, 100);
+    let start = page.saturating_sub(1).saturating_mul(page_size);
     let results: Vec<MediaAsset> = media_list.iter().skip(start).take(page_size).cloned().collect();
 
     Json(json!({
@@ -2148,9 +2641,10 @@ async fn upload_file(
             (StatusCode::CREATED, Json(json!(assets))).into_response()
         }
         Err(e) => {
+            tracing::error!("Upload failed: {:?}", e);
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": { "message": format!("Upload failed: {:?}", e) } })),
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "message": "Upload failed" } })),
             ).into_response()
         }
     }
@@ -2160,28 +2654,147 @@ async fn upload_file(
 // i18n LOCALES
 // ========================
 
-async fn i18n_get_locales() -> impl IntoResponse {
-    Json(json!([
-        {
-            "id": 1,
-            "name": "English (en)",
-            "code": "en",
-            "isDefault": true,
-            "createdAt": "2026-01-01T00:00:00.000Z",
-            "updatedAt": "2026-01-01T00:00:00.000Z"
-        }
-    ]))
+async fn i18n_get_locales(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let locales = state.locales.read().await;
+    Json(json!(&*locales))
 }
 
-async fn i18n_create_locale(Json(payload): Json<Value>) -> impl IntoResponse {
-    (StatusCode::CREATED, Json(json!({
-        "id": 2,
-        "name": payload.get("name").and_then(|v| v.as_str()).unwrap_or("Custom"),
-        "code": payload.get("code").and_then(|v| v.as_str()).unwrap_or("custom"),
-        "isDefault": false,
-        "createdAt": chrono::Utc::now().to_rfc3339(),
-        "updatedAt": chrono::Utc::now().to_rfc3339()
-    })))
+async fn i18n_create_locale(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthAdmin,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let name = match payload.get("name").and_then(|v| v.as_str()) {
+        Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "status": 400, "name": "ApplicationError", "message": "Locale name is required" } })),
+            ).into_response();
+        }
+    };
+
+    let code = match payload.get("code").and_then(|v| v.as_str()) {
+        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": { "status": 400, "name": "ApplicationError", "message": "Locale code is required" } })),
+            ).into_response();
+        }
+    };
+
+    let is_default = payload.get("isDefault").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let mut locales = state.locales.write().await;
+    if locales.iter().any(|l| l.code.eq_ignore_ascii_case(&code)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "status": 400, "name": "ApplicationError", "message": "This locale already exists" } })),
+        ).into_response();
+    }
+
+    if is_default {
+        let _ = state.db.clear_default_locale().await;
+        for l in locales.iter_mut() {
+            l.is_default = false;
+        }
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let new_loc = Locale {
+        id: (locales.len() as u64) + 1,
+        name,
+        code,
+        is_default,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    let inserted_id = state.db.insert_locale(&new_loc).await.unwrap_or(new_loc.id);
+    let mut final_loc = new_loc.clone();
+    final_loc.id = inserted_id;
+    locales.push(final_loc.clone());
+    drop(locales);
+
+    let _ = state.save_locales().await;
+
+    (StatusCode::CREATED, Json(json!(final_loc))).into_response()
+}
+
+async fn i18n_update_locale(
+    Path(id): Path<u64>,
+    State(state): State<Arc<AppState>>,
+    _auth: AuthAdmin,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let mut locales = state.locales.write().await;
+    let loc_idx = match locales.iter().position(|l| l.id == id) {
+        Some(idx) => idx,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": { "status": 404, "name": "NotFoundError", "message": "Locale not found" } })),
+            ).into_response();
+        }
+    };
+
+    let is_default = payload.get("isDefault").and_then(|v| v.as_bool()).unwrap_or(locales[loc_idx].is_default);
+    if let Some(new_name) = payload.get("name").and_then(|v| v.as_str()) {
+        if !new_name.trim().is_empty() {
+            locales[loc_idx].name = new_name.trim().to_string();
+        }
+    }
+
+    if is_default && !locales[loc_idx].is_default {
+        let _ = state.db.clear_default_locale().await;
+        for l in locales.iter_mut() {
+            l.is_default = false;
+        }
+    }
+    locales[loc_idx].is_default = is_default;
+    let now = chrono::Utc::now().to_rfc3339();
+    locales[loc_idx].updated_at = now.clone();
+
+    let updated = locales[loc_idx].clone();
+    let _ = state.db.update_locale(updated.id, &updated.name, updated.is_default, &updated.updated_at).await;
+    drop(locales);
+
+    let _ = state.save_locales().await;
+
+    (StatusCode::OK, Json(json!(updated))).into_response()
+}
+
+async fn i18n_delete_locale(
+    Path(id): Path<u64>,
+    State(state): State<Arc<AppState>>,
+    _auth: AuthAdmin,
+) -> impl IntoResponse {
+    let mut locales = state.locales.write().await;
+    let loc_idx = match locales.iter().position(|l| l.id == id) {
+        Some(idx) => idx,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": { "status": 404, "name": "NotFoundError", "message": "Locale not found" } })),
+            ).into_response();
+        }
+    };
+
+    if locales[loc_idx].is_default {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "status": 400, "name": "ApplicationError", "message": "Cannot delete the default locale" } })),
+        ).into_response();
+    }
+
+    let deleted = locales.remove(loc_idx);
+    let _ = state.db.delete_locale(id).await;
+    drop(locales);
+
+    let _ = state.save_locales().await;
+
+    (StatusCode::OK, Json(json!(deleted))).into_response()
 }
 
 async fn i18n_get_iso_locales() -> impl IntoResponse {
@@ -2190,7 +2803,13 @@ async fn i18n_get_iso_locales() -> impl IntoResponse {
         { "name": "Persian (fa)", "code": "fa" },
         { "name": "French (fr)", "code": "fr" },
         { "name": "German (de)", "code": "de" },
-        { "name": "Spanish (es)", "code": "es" }
+        { "name": "Spanish (es)", "code": "es" },
+        { "name": "Arabic (ar)", "code": "ar" },
+        { "name": "Italian (it)", "code": "it" },
+        { "name": "Turkish (tr)", "code": "tr" },
+        { "name": "Russian (ru)", "code": "ru" },
+        { "name": "Chinese (zh)", "code": "zh" },
+        { "name": "Japanese (ja)", "code": "ja" }
     ]))
 }
 
@@ -2217,7 +2836,11 @@ fn format_schema_for_ctb(schema: &ContentTypeSchema) -> Value {
         "collectionName": schema.info.plural_name,
         "info": schema.info,
         "options": schema.options,
-        "pluginOptions": {},
+        "pluginOptions": {
+            "i18n": {
+                "localized": true
+            }
+        },
         "visible": true,
         "restrictRelationsTo": null,
         "attributes": attrs_array
@@ -2329,47 +2952,92 @@ async fn delete_content_type(
     let mut schemas = state.schemas.write().await;
     if let Some(schema) = schemas.remove(&uid) {
         let _ = state.db.delete_content_type(&uid).await;
-        let file_name = format!("{}.json", schema.info.singular_name);
-        let path = state.schemas_dir.join(file_name);
-        let _ = fs::remove_file(path);
+        if let Ok(file_name) = safe_schema_filename(&schema.info.singular_name) {
+            let path = state.schemas_dir.join(file_name);
+            let _ = fs::remove_file(path);
+        }
         return (StatusCode::OK, Json(json!({ "data": { "uid": uid } }))).into_response();
     }
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Schema not found" }))).into_response()
 }
 
-#[derive(Deserialize)]
-struct BatchUpdateInner {
-    #[serde(rename = "contentTypes")]
-    content_types: Vec<ContentTypeSchema>,
-}
-
 async fn update_schema_batch(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<BatchUpdatePayloadWrapper>,
+    Json(raw_payload): Json<Value>,
 ) -> impl IntoResponse {
-    let cts = if let Some(wrapper) = payload.data {
-        wrapper.content_types
-    } else if let Some(cts) = payload.content_types {
-        cts
-    } else {
-        Vec::new()
-    };
-
     let mut schemas = state.schemas.write().await;
-    for schema in cts {
-        let _ = state.persist_schema(&schema).await;
-        schemas.insert(schema.uid.clone(), schema);
+
+    // Extract list of content type updates
+    let raw_cts = raw_payload
+        .get("data")
+        .and_then(|d| d.get("contentTypes"))
+        .or_else(|| raw_payload.get("contentTypes"))
+        .or_else(|| raw_payload.get("data"))
+        .and_then(|ct| ct.as_array());
+
+    if let Some(list) = raw_cts {
+        for item in list {
+            if let Ok(schema) = serde_json::from_value::<ContentTypeSchema>(item.clone()) {
+                let _ = state.persist_schema(&schema).await;
+                schemas.insert(schema.uid.clone(), schema);
+            } else if let Some(uid) = item.get("uid").and_then(|u| u.as_str()) {
+                let mut existing = schemas.get(uid).cloned().unwrap_or_else(|| {
+                    let singular = item.get("singularName").and_then(|s| s.as_str()).unwrap_or("entry");
+                    let plural = item.get("pluralName").and_then(|p| p.as_str()).unwrap_or("entries");
+                    let display = item.get("displayName").and_then(|d| d.as_str()).unwrap_or(singular);
+                    let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("collectionType").to_string();
+                    ContentTypeSchema {
+                        uid: uid.to_string(),
+                        kind,
+                        info: ContentTypeInfo {
+                            singular_name: singular.to_string(),
+                            plural_name: plural.to_string(),
+                            display_name: display.to_string(),
+                            description: None,
+                        },
+                        options: Some(json!({ "draftAndPublish": true })),
+                        attributes: HashMap::new(),
+                    }
+                });
+
+                if let Some(disp) = item.get("displayName").and_then(|d| d.as_str()) {
+                    existing.info.display_name = disp.to_string();
+                }
+                if let Some(sing) = item.get("singularName").and_then(|s| s.as_str()) {
+                    existing.info.singular_name = sing.to_string();
+                }
+                if let Some(plur) = item.get("pluralName").and_then(|p| p.as_str()) {
+                    existing.info.plural_name = plur.to_string();
+                }
+
+                if let Some(attr_map) = item.get("attributes").and_then(|a| a.as_object()) {
+                    for (k, v) in attr_map {
+                        if let Ok(attr_def) = serde_json::from_value::<AttributeDefinition>(v.clone()) {
+                            existing.attributes.insert(k.clone(), attr_def);
+                        }
+                    }
+                } else if let Some(attr_arr) = item.get("attributes").and_then(|a| a.as_array()) {
+                    for attr_op in attr_arr {
+                        let action = attr_op.get("action").and_then(|a| a.as_str()).unwrap_or("edit");
+                        if let Some(name) = attr_op.get("name").and_then(|n| n.as_str()) {
+                            if action == "delete" {
+                                existing.attributes.remove(name);
+                            } else if let Some(props) = attr_op.get("properties") {
+                                if let Ok(attr_def) = serde_json::from_value::<AttributeDefinition>(props.clone()) {
+                                    existing.attributes.insert(name.to_string(), attr_def);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let _ = state.persist_schema(&existing).await;
+                schemas.insert(existing.uid.clone(), existing);
+            }
+        }
     }
 
-    (StatusCode::OK, Json(json!({ "success": true })))
-}
-
-#[derive(Deserialize)]
-struct BatchUpdatePayloadWrapper {
-    #[serde(default)]
-    data: Option<BatchUpdateInner>,
-    #[serde(rename = "contentTypes", default)]
-    content_types: Option<Vec<ContentTypeSchema>>,
+    (StatusCode::OK, Json(json!({ "data": {}, "success": true })))
 }
 
 async fn ctb_get_components() -> impl IntoResponse {
@@ -2594,11 +3262,11 @@ async fn update_content_type_configuration(
     Json(json!({ "data": { "uid": uid, "configuration": payload } }))
 }
 
-fn format_entry_data(entry: &ContentEntry) -> Value {
+fn format_entry_data(entry: &ContentEntry, siblings: &[ContentEntry]) -> Value {
     let status = if entry.published_at.is_some() { "published" } else { "draft" };
     let mut map = serde_json::Map::new();
     for (k, v) in &entry.fields {
-        if k != "id" && k != "documentId" && k != "createdAt" && k != "updatedAt" && k != "publishedAt" && k != "status" && k != "locale" {
+        if k != "id" && k != "documentId" && k != "createdAt" && k != "updatedAt" && k != "publishedAt" && k != "status" && k != "locale" && k != "localizations" {
             map.insert(k.clone(), v.clone());
         }
     }
@@ -2609,30 +3277,76 @@ fn format_entry_data(entry: &ContentEntry) -> Value {
     map.insert("publishedAt".to_string(), json!(entry.published_at));
     map.insert("locale".to_string(), json!(entry.locale.as_deref().unwrap_or("en")));
     map.insert("status".to_string(), json!(status));
+
+    let localizations: Vec<Value> = siblings
+        .iter()
+        .filter(|s| s.id != entry.id && s.document_id == entry.document_id)
+        .map(|s| {
+            let s_status = if s.published_at.is_some() { "published" } else { "draft" };
+            let mut s_map = serde_json::Map::new();
+            for (k, v) in &s.fields {
+                if k != "id" && k != "documentId" && k != "createdAt" && k != "updatedAt" && k != "publishedAt" && k != "status" && k != "locale" && k != "localizations" {
+                    s_map.insert(k.clone(), v.clone());
+                }
+            }
+            s_map.insert("id".to_string(), json!(s.id));
+            s_map.insert("documentId".to_string(), json!(s.document_id));
+            s_map.insert("locale".to_string(), json!(s.locale.as_deref().unwrap_or("en")));
+            s_map.insert("status".to_string(), json!(s_status));
+            s_map.insert("createdAt".to_string(), json!(s.created_at));
+            s_map.insert("updatedAt".to_string(), json!(s.updated_at));
+            s_map.insert("publishedAt".to_string(), json!(s.published_at));
+            Value::Object(s_map)
+        })
+        .collect();
+    map.insert("localizations".to_string(), json!(localizations));
+
     Value::Object(map)
 }
 
-fn format_entry_response(entry: &ContentEntry) -> Value {
-    let data = format_entry_data(entry);
-    let status = if entry.published_at.is_some() { "published" } else { "draft" };
-    let locale = entry.locale.as_deref().unwrap_or("en");
+fn format_entry_response(entry: &ContentEntry, siblings: &[ContentEntry], default_loc: &str) -> Value {
+    let data = format_entry_data(entry, siblings);
+    let mut available_status = Vec::new();
+    let mut available_locales = Vec::new();
+
+    for s in siblings.iter().filter(|s| s.document_id == entry.document_id) {
+        let s_status = if s.published_at.is_some() { "published" } else { "draft" };
+        let s_locale = s.locale.as_deref().unwrap_or("en");
+        if !available_locales.contains(&s_locale.to_string()) {
+            available_locales.push(s_locale.to_string());
+        }
+        available_status.push(json!({
+            "id": s.id,
+            "documentId": s.document_id,
+            "locale": s_locale,
+            "status": s_status,
+            "createdAt": s.created_at,
+            "updatedAt": s.updated_at,
+            "publishedAt": s.published_at
+        }));
+    }
+
+    if available_status.is_empty() {
+        let status = if entry.published_at.is_some() { "published" } else { "draft" };
+        let loc = entry.locale.as_deref().unwrap_or("en");
+        available_locales.push(loc.to_string());
+        available_status.push(json!({
+            "id": entry.id,
+            "documentId": entry.document_id,
+            "locale": loc,
+            "status": status,
+            "createdAt": entry.created_at,
+            "updatedAt": entry.updated_at,
+            "publishedAt": entry.published_at
+        }));
+    }
 
     json!({
         "data": data,
         "meta": {
-            "availableStatus": [
-                {
-                    "id": entry.id,
-                    "documentId": entry.document_id,
-                    "locale": locale,
-                    "status": status,
-                    "createdAt": entry.created_at,
-                    "updatedAt": entry.updated_at,
-                    "publishedAt": entry.published_at
-                }
-            ],
-            "availableLocales": [],
-            "defaultLocale": "en"
+            "availableStatus": available_status,
+            "availableLocales": available_locales,
+            "defaultLocale": default_loc
         }
     })
 }
@@ -2645,7 +3359,7 @@ async fn get_entries(
     let entries_map = state.entries.read().await;
     let list = entries_map.get(&uid).cloned().unwrap_or_default();
     let query_res = query::execute_query(&list, &params);
-    let formatted_list: Vec<Value> = query_res.results.iter().map(format_entry_data).collect();
+    let formatted_list: Vec<Value> = query_res.results.iter().map(|e| format_entry_data(e, &list)).collect();
     Json(json!({
         "results": formatted_list,
         "pagination": {
@@ -2660,9 +3374,11 @@ async fn get_entries(
 async fn create_entry(
     Path(uid): Path<String>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
     Json(mut payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
     let now = chrono::Utc::now().to_rfc3339();
+    let default_loc = state.default_locale_code().await;
     let doc_id = payload
         .remove("documentId")
         .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -2670,10 +3386,26 @@ async fn create_entry(
     let locale = payload
         .remove("locale")
         .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "en".to_string());
+        .or_else(|| params.get("locale").cloned())
+        .unwrap_or_else(|| default_loc.clone());
 
     let mut entries_map = state.entries.write().await;
     let entries = entries_map.entry(uid.clone()).or_default();
+
+    // If entry with (document_id, locale) already exists, update it
+    if let Some(existing) = entries.iter_mut().find(|e| e.document_id == doc_id && e.locale.as_deref() == Some(&locale)) {
+        for (k, v) in payload {
+            existing.fields.insert(k, v);
+        }
+        existing.updated_at = now.clone();
+        let updated = existing.clone();
+        let _ = state.db.upsert_entry(&uid, &updated).await;
+        let siblings = entries.clone();
+        drop(entries_map);
+        let _ = state.save_entries(&uid).await;
+        return (StatusCode::OK, Json(format_entry_response(&updated, &siblings, &default_loc)));
+    }
+
     let next_id = (entries.len() as u64) + 1;
 
     let entry = ContentEntry {
@@ -2689,12 +3421,13 @@ async fn create_entry(
 
     let _ = state.db.upsert_entry(&uid, &entry).await;
     entries.push(entry.clone());
+    let siblings = entries.clone();
     drop(entries_map);
     let _ = state.save_entries(&uid).await;
 
     // Dispatch webhook
     let webhooks = state.webhooks.read().await;
-    state.webhook_dispatcher.dispatch(&webhooks, "entry.create", &uid, format_entry_data(&entry)).await;
+    state.webhook_dispatcher.dispatch(&webhooks, "entry.create", &uid, format_entry_data(&entry, &siblings)).await;
 
     // Log audit
     let _ = state.db.insert_audit_log(&AuditLogEntry {
@@ -2721,45 +3454,75 @@ async fn create_entry(
         created_at: now.clone(),
     }).await;
 
-    (StatusCode::CREATED, Json(format_entry_response(&entry)))
+    (StatusCode::CREATED, Json(format_entry_response(&entry, &siblings, &default_loc)))
 }
 
 async fn get_entry(
     Path((uid, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    let default_loc = state.default_locale_code().await;
+    let req_locale = params.get("locale").or_else(|| params.get("plugins[i18n][locale]"));
+
     let mut entries_map = state.entries.write().await;
     let entries = entries_map.entry(uid.clone()).or_default();
-    if let Some(entry) = entries.iter().find(|e| e.document_id == id || e.id.to_string() == id) {
-        return (StatusCode::OK, Json(format_entry_response(entry)));
+
+    // 1. Match by numeric ID
+    if let Ok(num_id) = id.parse::<u64>() {
+        if let Some(entry) = entries.iter().find(|e| e.id == num_id) {
+            let siblings = entries.clone();
+            return (StatusCode::OK, Json(format_entry_response(entry, &siblings, &default_loc)));
+        }
     }
 
-    // Auto-heal / initialize draft entry if requested by UUID or string ID
-    let now = chrono::Utc::now().to_rfc3339();
-    let next_id = (entries.len() as u64) + 1;
-    let new_entry = ContentEntry {
-        id: next_id,
-        document_id: id,
-        created_at: now.clone(),
-        updated_at: now.clone(),
-        published_at: None,
-        locale: Some("en".to_string()),
-        status: Some("draft".to_string()),
-        fields: HashMap::new(),
-    };
-    let _ = state.db.upsert_entry(&uid, &new_entry).await;
-    entries.push(new_entry.clone());
-    drop(entries_map);
-    let _ = state.save_entries(&uid).await;
+    // 2. Match by document_id + requested locale
+    if let Some(loc) = req_locale {
+        if let Some(entry) = entries.iter().find(|e| e.document_id == id && e.locale.as_deref() == Some(loc)) {
+            let siblings = entries.clone();
+            return (StatusCode::OK, Json(format_entry_response(entry, &siblings, &default_loc)));
+        }
+    }
 
-    (StatusCode::OK, Json(format_entry_response(&new_entry)))
+    // 3. Match by document_id (prefer default locale or first match)
+    if let Some(entry) = entries.iter().find(|e| e.document_id == id && e.locale.as_deref() == Some(&default_loc))
+        .or_else(|| entries.iter().find(|e| e.document_id == id || e.id.to_string() == id)) {
+        let siblings = entries.clone();
+        return (StatusCode::OK, Json(format_entry_response(entry, &siblings, &default_loc)));
+    }
+
+    // Unknown entries are a 404. Reads must never create or persist drafts.
+    drop(entries_map);
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": {
+                "status": 404,
+                "name": "NotFoundError",
+                "message": "Entry not found"
+            }
+        })),
+    )
 }
 
 async fn update_entry(
     Path((uid, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
     Json(mut payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
+    let default_loc = state.default_locale_code().await;
+    let target_locale = payload.remove("locale")
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .or_else(|| params.get("locale").cloned());
+
+    let expected_updated_at = payload.remove("_expectedUpdatedAt")
+        .or_else(|| payload.remove("_collisionCheckUpdatedAt"))
+        .and_then(|v| v.as_str().map(|s| s.to_string()));
+    let force_overwrite = payload.remove("_forceOverwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     payload.remove("id");
     payload.remove("documentId");
     payload.remove("createdAt");
@@ -2771,19 +3534,50 @@ async fn update_entry(
     let mut entries_map = state.entries.write().await;
     let entries = entries_map.entry(uid.clone()).or_default();
 
-    if let Some(entry) = entries.iter_mut().find(|e| e.document_id == id || e.id.to_string() == id) {
+    let entry_pos = if let Ok(num_id) = id.parse::<u64>() {
+        entries.iter().position(|e| e.id == num_id)
+    } else if let Some(ref loc) = target_locale {
+        entries.iter().position(|e| e.document_id == id && e.locale.as_deref() == Some(loc))
+            .or_else(|| entries.iter().position(|e| e.document_id == id))
+    } else {
+        entries.iter().position(|e| e.document_id == id || e.id.to_string() == id)
+    };
+
+    if let Some(pos) = entry_pos {
+        let entry = &mut entries[pos];
+
+        if !force_overwrite {
+            if let Some(ref exp) = expected_updated_at {
+                if &entry.updated_at != exp {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "ConflictError",
+                            "message": "The entry was modified by another user since you loaded it.",
+                            "currentUpdatedAt": entry.updated_at,
+                            "expectedUpdatedAt": exp
+                        })),
+                    );
+                }
+            }
+        }
+
         for (k, v) in payload {
             entry.fields.insert(k, v);
+        }
+        if let Some(loc) = target_locale {
+            entry.locale = Some(loc);
         }
         entry.updated_at = now.clone();
         let updated = entry.clone();
         let _ = state.db.upsert_entry(&uid, &updated).await;
+        let siblings = entries.clone();
         drop(entries_map);
         let _ = state.save_entries(&uid).await;
 
         // Dispatch webhook
         let webhooks = state.webhooks.read().await;
-        state.webhook_dispatcher.dispatch(&webhooks, "entry.update", &uid, format_entry_data(&updated)).await;
+        state.webhook_dispatcher.dispatch(&webhooks, "entry.update", &uid, format_entry_data(&updated, &siblings)).await;
 
         // Record revision
         let prev_revs = state.db.load_revisions(&uid, &updated.document_id).await.unwrap_or_default();
@@ -2799,7 +3593,7 @@ async fn update_entry(
             created_at: now,
         }).await;
 
-        return (StatusCode::OK, Json(format_entry_response(&updated)));
+        return (StatusCode::OK, Json(format_entry_response(&updated, &siblings, &default_loc)));
     }
 
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Entry not found" })))
@@ -2808,23 +3602,36 @@ async fn update_entry(
 async fn delete_entry(
     Path((uid, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    let req_locale = params.get("locale").or_else(|| params.get("plugins[i18n][locale]"));
     let mut entries_map = state.entries.write().await;
     let entries = entries_map.entry(uid.clone()).or_default();
     let before = entries.len();
     let mut deleted_entry = None;
-    if let Some(pos) = entries.iter().position(|e| e.document_id == id || e.id.to_string() == id) {
-        deleted_entry = Some(entries.remove(pos));
+
+    let pos = if let Ok(num_id) = id.parse::<u64>() {
+        entries.iter().position(|e| e.id == num_id)
+    } else if let Some(loc) = req_locale {
+        entries.iter().position(|e| e.document_id == id && e.locale.as_deref() == Some(loc))
+            .or_else(|| entries.iter().position(|e| e.document_id == id))
+    } else {
+        entries.iter().position(|e| e.document_id == id || e.id.to_string() == id)
+    };
+
+    if let Some(p) = pos {
+        deleted_entry = Some(entries.remove(p));
     }
 
     if entries.len() != before {
         let _ = state.db.delete_entry(&uid, &id).await;
+        let siblings = entries.clone();
         drop(entries_map);
         let _ = state.save_entries(&uid).await;
 
         if let Some(de) = deleted_entry {
             let webhooks = state.webhooks.read().await;
-            state.webhook_dispatcher.dispatch(&webhooks, "entry.delete", &uid, format_entry_data(&de)).await;
+            state.webhook_dispatcher.dispatch(&webhooks, "entry.delete", &uid, format_entry_data(&de, &siblings)).await;
         }
 
         return (StatusCode::OK, Json(json!({ "data": { "documentId": id } })));
@@ -2836,22 +3643,36 @@ async fn delete_entry(
 async fn publish_entry(
     Path((uid, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    let default_loc = state.default_locale_code().await;
     let now = chrono::Utc::now().to_rfc3339();
     let mut entries_map = state.entries.write().await;
     let entries = entries_map.entry(uid.clone()).or_default();
 
-    if let Some(entry) = entries.iter_mut().find(|e| e.document_id == id || e.id.to_string() == id) {
+    let req_locale = params.get("locale").or_else(|| params.get("plugins[i18n][locale]"));
+    let entry_pos = if let Ok(num_id) = id.parse::<u64>() {
+        entries.iter().position(|e| e.id == num_id)
+    } else if let Some(loc) = req_locale {
+        entries.iter().position(|e| e.document_id == id && e.locale.as_deref() == Some(loc))
+            .or_else(|| entries.iter().position(|e| e.document_id == id))
+    } else {
+        entries.iter().position(|e| e.document_id == id || e.id.to_string() == id)
+    };
+
+    if let Some(pos) = entry_pos {
+        let entry = &mut entries[pos];
         entry.published_at = Some(now.clone());
         entry.updated_at = now.clone();
         entry.status = Some("published".to_string());
         let updated = entry.clone();
         let _ = state.db.upsert_entry(&uid, &updated).await;
+        let siblings = entries.clone();
         drop(entries_map);
         let _ = state.save_entries(&uid).await;
 
         let webhooks = state.webhooks.read().await;
-        state.webhook_dispatcher.dispatch(&webhooks, "entry.publish", &uid, format_entry_data(&updated)).await;
+        state.webhook_dispatcher.dispatch(&webhooks, "entry.publish", &uid, format_entry_data(&updated, &siblings)).await;
 
         // Record revision
         let prev_revs = state.db.load_revisions(&uid, &updated.document_id).await.unwrap_or_default();
@@ -2867,7 +3688,7 @@ async fn publish_entry(
             created_at: now,
         }).await;
 
-        return (StatusCode::OK, Json(format_entry_response(&updated)));
+        return (StatusCode::OK, Json(format_entry_response(&updated, &siblings, &default_loc)));
     }
 
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Entry not found" })))
@@ -2876,27 +3697,114 @@ async fn publish_entry(
 async fn unpublish_entry(
     Path((uid, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    let default_loc = state.default_locale_code().await;
     let now = chrono::Utc::now().to_rfc3339();
     let mut entries_map = state.entries.write().await;
     let entries = entries_map.entry(uid.clone()).or_default();
 
-    if let Some(entry) = entries.iter_mut().find(|e| e.document_id == id || e.id.to_string() == id) {
+    let req_locale = params.get("locale").or_else(|| params.get("plugins[i18n][locale]"));
+    let entry_pos = if let Ok(num_id) = id.parse::<u64>() {
+        entries.iter().position(|e| e.id == num_id)
+    } else if let Some(loc) = req_locale {
+        entries.iter().position(|e| e.document_id == id && e.locale.as_deref() == Some(loc))
+            .or_else(|| entries.iter().position(|e| e.document_id == id))
+    } else {
+        entries.iter().position(|e| e.document_id == id || e.id.to_string() == id)
+    };
+
+    if let Some(pos) = entry_pos {
+        let entry = &mut entries[pos];
         entry.published_at = None;
         entry.updated_at = now;
         entry.status = Some("draft".to_string());
         let updated = entry.clone();
         let _ = state.db.upsert_entry(&uid, &updated).await;
+        let siblings = entries.clone();
         drop(entries_map);
         let _ = state.save_entries(&uid).await;
 
         let webhooks = state.webhooks.read().await;
-        state.webhook_dispatcher.dispatch(&webhooks, "entry.unpublish", &uid, format_entry_data(&updated)).await;
+        state.webhook_dispatcher.dispatch(&webhooks, "entry.unpublish", &uid, format_entry_data(&updated, &siblings)).await;
 
-        return (StatusCode::OK, Json(format_entry_response(&updated)));
+        return (StatusCode::OK, Json(format_entry_response(&updated, &siblings, &default_loc)));
     }
 
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Entry not found" })))
+}
+
+#[derive(Deserialize)]
+pub struct PresencePayload {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "userName", default = "default_presence_user")]
+    pub user_name: String,
+    #[serde(rename = "userEmail", default = "default_presence_email")]
+    pub user_email: String,
+}
+
+fn default_presence_user() -> String {
+    "Admin".to_string()
+}
+
+fn default_presence_email() -> String {
+    "admin@matin.com".to_string()
+}
+
+async fn register_active_editor(
+    Path((uid, id)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PresencePayload>,
+) -> impl IntoResponse {
+    let key = format!("{}:{}", uid, id);
+    let now = chrono::Utc::now().timestamp();
+    let mut map = state.active_editors.write().await;
+    let list = map.entry(key).or_default();
+    
+    // Prune stale sessions older than 30s
+    list.retain(|e| now - e.last_seen < 30);
+
+    if let Some(existing) = list.iter_mut().find(|e| e.session_id == payload.session_id) {
+        existing.last_seen = now;
+        existing.user_name = payload.user_name;
+        existing.user_email = payload.user_email;
+    } else {
+        list.push(ActiveEditor {
+            session_id: payload.session_id,
+            user_name: payload.user_name,
+            user_email: payload.user_email,
+            last_seen: now,
+        });
+    }
+
+    (StatusCode::OK, Json(json!({ "data": { "activeEditors": list } })))
+}
+
+async fn get_active_editors(
+    Path((uid, id)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let key = format!("{}:{}", uid, id);
+    let now = chrono::Utc::now().timestamp();
+    let mut map = state.active_editors.write().await;
+    let list = map.entry(key).or_default();
+    list.retain(|e| now - e.last_seen < 30);
+    (StatusCode::OK, Json(json!({ "data": { "activeEditors": list } })))
+}
+
+async fn remove_active_editor(
+    Path((uid, id)): Path<(String, String)>,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let key = format!("{}:{}", uid, id);
+    let session_id = params.get("sessionId").cloned().unwrap_or_default();
+    let mut map = state.active_editors.write().await;
+    if let Some(list) = map.get_mut(&key) {
+        list.retain(|e| e.session_id != session_id);
+    }
+    (StatusCode::OK, Json(json!({ "data": { "ok": true } })))
 }
 
 #[derive(Deserialize)]
@@ -3046,7 +3954,7 @@ async fn public_get_collection(
             .collect();
 
         let query_res = query::execute_query(&published_entries, &params);
-        let formatted: Vec<Value> = query_res.results.iter().map(format_entry_data).collect();
+        let formatted: Vec<Value> = query_res.results.iter().map(|e| format_entry_data(e, &published_entries)).collect();
 
         return (
             StatusCode::OK,
@@ -3079,6 +3987,7 @@ async fn public_get_collection(
 async fn public_get_entry(
     Path((plural, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let schemas = state.schemas.read().await;
     let target_uid = schemas.values().find(|s| s.info.plural_name == plural).map(|s| s.uid.clone());
@@ -3086,8 +3995,17 @@ async fn public_get_entry(
     if let Some(uid) = target_uid {
         let entries_map = state.entries.read().await;
         if let Some(entries) = entries_map.get(&uid) {
-            if let Some(entry) = entries.iter().find(|e| (e.document_id == id || e.id.to_string() == id) && e.published_at.is_some()) {
-                return (StatusCode::OK, Json(json!({ "data": format_entry_data(entry) }))).into_response();
+            let published: Vec<ContentEntry> = entries.iter().filter(|e| e.published_at.is_some()).cloned().collect();
+            let req_locale = params.get("locale").or_else(|| params.get("plugins[i18n][locale]"));
+
+            let found = if let Some(loc) = req_locale {
+                published.iter().find(|e| (e.document_id == id || e.id.to_string() == id) && e.locale.as_deref() == Some(loc))
+            } else {
+                published.iter().find(|e| e.document_id == id || e.id.to_string() == id)
+            };
+
+            if let Some(entry) = found {
+                return (StatusCode::OK, Json(json!({ "data": format_entry_data(entry, &published) }))).into_response();
             }
         }
     }
@@ -3107,6 +4025,8 @@ async fn public_get_entry(
 async fn public_create_entry(
     Path(plural): Path<String>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    _auth: AuthAdmin,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
     let schemas = state.schemas.read().await;
@@ -3114,7 +4034,7 @@ async fn public_create_entry(
     drop(schemas);
 
     if let Some(uid) = target_uid {
-        return create_entry(Path(uid), State(state), Json(payload)).await.into_response();
+        return create_entry(Path(uid), State(state), Query(params), Json(payload)).await.into_response();
     }
 
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Collection not found" }))).into_response()
@@ -3123,6 +4043,8 @@ async fn public_create_entry(
 async fn public_update_entry(
     Path((plural, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    _auth: AuthAdmin,
     Json(payload): Json<HashMap<String, Value>>,
 ) -> impl IntoResponse {
     let schemas = state.schemas.read().await;
@@ -3130,7 +4052,7 @@ async fn public_update_entry(
     drop(schemas);
 
     if let Some(uid) = target_uid {
-        return update_entry(Path((uid, id)), State(state), Json(payload)).await.into_response();
+        return update_entry(Path((uid, id)), State(state), Query(params), Json(payload)).await.into_response();
     }
 
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Collection not found" }))).into_response()
@@ -3139,13 +4061,15 @@ async fn public_update_entry(
 async fn public_delete_entry(
     Path((plural, id)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    _auth: AuthAdmin,
 ) -> impl IntoResponse {
     let schemas = state.schemas.read().await;
     let target_uid = schemas.values().find(|s| s.info.plural_name == plural).map(|s| s.uid.clone());
     drop(schemas);
 
     if let Some(uid) = target_uid {
-        return delete_entry(Path((uid, id)), State(state)).await.into_response();
+        return delete_entry(Path((uid, id)), State(state), Query(params)).await.into_response();
     }
 
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Collection not found" }))).into_response()
@@ -3169,7 +4093,10 @@ async fn get_entry_revisions(
 
     match state.db.load_revisions(&uid, &target_doc_id).await {
         Ok(revs) => (StatusCode::OK, Json(json!({ "data": revs }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => {
+            tracing::warn!("Failed to load revisions for {}: {:?}", uid, e);
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to load revisions" }))).into_response()
+        }
     }
 }
 
@@ -3180,7 +4107,10 @@ async fn restore_entry_revision(
     let rev = match state.db.load_revision_by_id(rev_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "Revision not found" }))).into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => {
+            tracing::warn!("Failed to load revision {}: {:?}", rev_id, e);
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Failed to load revision" }))).into_response();
+        }
     };
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -3197,6 +4127,8 @@ async fn restore_entry_revision(
         entry.updated_at = now.clone();
         let updated = entry.clone();
         let _ = state.db.upsert_entry(&uid, &updated).await;
+        let siblings = entries.clone();
+        let default_loc = state.default_locale_code().await;
         drop(entries_map);
         let _ = state.save_entries(&uid).await;
 
@@ -3212,9 +4144,9 @@ async fn restore_entry_revision(
         }).await;
 
         let webhooks = state.webhooks.read().await;
-        state.webhook_dispatcher.dispatch(&webhooks, "entry.update", &uid, format_entry_data(&updated)).await;
+        state.webhook_dispatcher.dispatch(&webhooks, "entry.update", &uid, format_entry_data(&updated, &siblings)).await;
 
-        return (StatusCode::OK, Json(format_entry_response(&updated))).into_response();
+        return (StatusCode::OK, Json(format_entry_response(&updated, &siblings, &default_loc))).into_response();
     }
 
     (StatusCode::NOT_FOUND, Json(json!({ "error": "Entry not found" }))).into_response()
@@ -3229,8 +4161,15 @@ async fn upload_resize_file(
     Query(query): Query<media::TransformQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    match media::MediaService::process_dynamic_resize(&state.uploads_dir, &filename, query) {
-        Ok((bytes, mime)) => (
+    // Image decoding/resizing is CPU-bound; keep it off the async runtime.
+    let uploads_dir = state.uploads_dir.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        media::MediaService::process_dynamic_resize(&uploads_dir, &filename, query)
+    })
+    .await;
+
+    match task {
+        Ok(Ok((bytes, mime))) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, mime),
@@ -3238,10 +4177,20 @@ async fn upload_resize_file(
             ],
             bytes,
         ).into_response(),
-        Err(e) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": e.to_string() })),
-        ).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("Image resize failed: {:?}", e);
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Image not found or could not be processed" })),
+            ).into_response()
+        }
+        Err(e) => {
+            tracing::error!("Image resize worker failed: {:?}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Image processing unavailable" })),
+            ).into_response()
+        }
     }
 }
 

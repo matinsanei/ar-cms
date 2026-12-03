@@ -7,7 +7,7 @@ use std::str::FromStr;
 use tracing::info;
 
 use crate::models::{
-    AdminRole, AdminUser, ApiToken, AuditLogEntry, ContentEntry, ContentRevision, ContentTypeSchema, MediaAsset, Webhook,
+    AdminRole, AdminUser, ApiToken, AuditLogEntry, ComponentSchema, ContentEntry, ContentRevision, ContentTypeSchema, Locale, MediaAsset, Webhook,
 };
 
 pub struct Database {
@@ -102,6 +102,15 @@ impl Database {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS cms_components (
+                uid TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS cms_entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 document_id TEXT NOT NULL,
@@ -155,6 +164,15 @@ impl Database {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_cms_revisions_doc ON cms_revisions(uid, document_id);
+
+            CREATE TABLE IF NOT EXISTS cms_locales (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                code TEXT NOT NULL UNIQUE,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )
         .execute(pool)
@@ -450,6 +468,56 @@ impl Database {
         Ok(())
     }
 
+    pub async fn load_components(&self) -> Result<HashMap<String, ComponentSchema>> {
+        let rows = sqlx::query("SELECT uid, schema_json FROM cms_components")
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut map = HashMap::new();
+        for r in rows {
+            let uid: String = r.get("uid");
+            let schema_str: String = r.get("schema_json");
+            if let Ok(comp) = serde_json::from_str::<ComponentSchema>(&schema_str) {
+                map.insert(uid, comp);
+            }
+        }
+        Ok(map)
+    }
+
+    pub async fn upsert_component(&self, comp: &ComponentSchema) -> Result<()> {
+        let schema_json = serde_json::to_string(comp)?;
+        let now = chrono::Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"
+            INSERT INTO cms_components (uid, category, display_name, schema_json, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+            ON CONFLICT(uid) DO UPDATE SET
+                category = excluded.category,
+                display_name = excluded.display_name,
+                schema_json = excluded.schema_json,
+                updated_at = excluded.updated_at
+            "#
+        )
+        .bind(&comp.uid)
+        .bind(&comp.category)
+        .bind(&comp.info.display_name)
+        .bind(schema_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn delete_component(&self, uid: &str) -> Result<()> {
+        sqlx::query("DELETE FROM cms_components WHERE uid = ?1")
+            .bind(uid)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // ========================
     // ENTRIES
     // ========================
@@ -730,5 +798,77 @@ impl Database {
         } else {
             Ok(None)
         }
+    }
+
+    // ========================
+    // LOCALES (i18n)
+    // ========================
+
+    pub async fn load_locales(&self) -> Result<Vec<Locale>> {
+        let rows = sqlx::query(
+            "SELECT id, name, code, is_default, created_at, updated_at FROM cms_locales ORDER BY id ASC"
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(Locale {
+                id: r.get::<i64, _>("id") as u64,
+                name: r.get("name"),
+                code: r.get("code"),
+                is_default: r.get::<i64, _>("is_default") != 0,
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            });
+        }
+        Ok(list)
+    }
+
+    pub async fn insert_locale(&self, loc: &Locale) -> Result<u64> {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO cms_locales (name, code, is_default, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            "#
+        )
+        .bind(&loc.name)
+        .bind(&loc.code)
+        .bind(if loc.is_default { 1i64 } else { 0i64 })
+        .bind(&loc.created_at)
+        .bind(&loc.updated_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(res.last_insert_rowid() as u64)
+    }
+
+    pub async fn update_locale(&self, id: u64, name: &str, is_default: bool, updated_at: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE cms_locales SET name = ?1, is_default = ?2, updated_at = ?3 WHERE id = ?4"
+        )
+        .bind(name)
+        .bind(if is_default { 1i64 } else { 0i64 })
+        .bind(updated_at)
+        .bind(id as i64)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn clear_default_locale(&self) -> Result<()> {
+        sqlx::query("UPDATE cms_locales SET is_default = 0")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_locale(&self, id: u64) -> Result<()> {
+        sqlx::query("DELETE FROM cms_locales WHERE id = ?1")
+            .bind(id as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 }

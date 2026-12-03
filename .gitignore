@@ -34,3 +34,6 @@ Thumbs.db
 server/data/*.db*
 server/data/uploads/*
 !server/data/uploads/.gitkeep
+
+# Runtime secrets — never commit tokens
+server/data/tokens.json

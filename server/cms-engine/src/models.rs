@@ -47,6 +47,37 @@ pub struct ContentTypeSchema {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentInfo {
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn default_model_type_component() -> String {
+    "component".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComponentSchema {
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default = "default_model_type_component", rename = "modelType")]
+    pub model_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "collectionName")]
+    pub collection_name: Option<String>,
+    pub info: ComponentInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
+    #[serde(default)]
+    pub attributes: HashMap<String, AttributeDefinition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContentEntry {
     pub id: u64,
     #[serde(rename = "documentId")]
@@ -192,6 +223,35 @@ pub struct MediaAsset {
     pub created_at: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
+}
+
+// ========================
+// i18n LOCALES
+// ========================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Locale {
+    pub id: u64,
+    pub name: String,
+    pub code: String,
+    #[serde(rename = "isDefault", default)]
+    pub is_default: bool,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveEditor {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "userName")]
+    pub user_name: String,
+    #[serde(rename = "userEmail")]
+    pub user_email: String,
+    #[serde(rename = "lastSeen")]
+    pub last_seen: i64,
 }
 
 // ========================

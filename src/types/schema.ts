@@ -41,14 +41,36 @@ export interface ContentTypeSchema {
   options?: {
     draftAndPublish?: boolean;
   };
+  pluginOptions?: {
+    i18n?: {
+      localized?: boolean;
+    };
+    [key: string]: any;
+  };
   attributes: Record<string, AttributeDefinition>;
 }
 
 export interface ContentEntry {
   id: string | number;
   documentId?: string;
+  locale?: string;
+  localizations?: ContentEntry[];
   createdAt: string;
   updatedAt: string;
   publishedAt?: string | null;
   [key: string]: any;
+}
+
+export interface Locale {
+  id: number;
+  name: string;
+  code: string;
+  isDefault: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface IsoLocale {
+  name: string;
+  code: string;
 }

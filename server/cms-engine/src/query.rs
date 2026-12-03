@@ -252,7 +252,7 @@ pub fn execute_query(
         .get("pagination[pageSize]")
         .or_else(|| params.get("pageSize"))
         .and_then(|ps| ps.parse().ok())
-        .unwrap_or(25)
+        .unwrap_or(100)
         .clamp(1, 100);
 
     let page_count = if total == 0 { 1 } else { (total + page_size - 1) / page_size };

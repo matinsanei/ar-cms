@@ -2,6 +2,36 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 
+const backendProxy = {
+  '/admin': {
+    target: 'http://127.0.0.1:8088',
+    bypass: (req: any) => {
+      if (req.headers.accept?.includes('text/html')) {
+        return '/index.html';
+      }
+    },
+  },
+  '/content-type-builder': {
+    target: 'http://127.0.0.1:8088',
+    bypass: (req: any) => {
+      if (req.headers.accept?.includes('text/html')) {
+        return '/index.html';
+      }
+    },
+  },
+  '/content-manager': {
+    target: 'http://127.0.0.1:8088',
+    bypass: (req: any) => {
+      if (req.headers.accept?.includes('text/html')) {
+        return '/index.html';
+      }
+    },
+  },
+  '/upload': 'http://127.0.0.1:8088',
+  '/i18n': 'http://127.0.0.1:8088',
+  '/api': 'http://127.0.0.1:8088',
+};
+
 export default defineConfig({
   plugins: [react()],
   css: {
@@ -28,34 +58,11 @@ export default defineConfig({
   },
   server: {
     port: 1337,
-    proxy: {
-      '/admin': {
-        target: 'http://127.0.0.1:8088',
-        bypass: (req) => {
-          if (req.headers.accept?.includes('text/html')) {
-            return '/index.html';
-          }
-        },
-      },
-      '/content-type-builder': {
-        target: 'http://127.0.0.1:8088',
-        bypass: (req) => {
-          if (req.headers.accept?.includes('text/html')) {
-            return '/index.html';
-          }
-        },
-      },
-      '/content-manager': {
-        target: 'http://127.0.0.1:8088',
-        bypass: (req) => {
-          if (req.headers.accept?.includes('text/html')) {
-            return '/index.html';
-          }
-        },
-      },
-      '/upload': 'http://127.0.0.1:8088',
-      '/i18n': 'http://127.0.0.1:8088',
-      '/api': 'http://127.0.0.1:8088',
-    },
+    proxy: backendProxy,
+  },
+  preview: {
+    port: 1337,
+    host: '0.0.0.0',
+    proxy: backendProxy,
   },
 });

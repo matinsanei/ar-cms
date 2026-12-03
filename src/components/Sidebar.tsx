@@ -7,7 +7,7 @@ import {
   Database, 
   FileText, 
   PlusCircle, 
-  Sparkles,
+  Globe,
   ChevronRight,
   HardDrive
 } from 'lucide-react';
@@ -26,8 +26,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ contentTypes }) => {
     <aside className="w-64 bg-[#212134] text-white flex flex-col h-screen border-r border-[#181826] select-none flex-shrink-0">
       {/* Brand Header */}
       <div className="h-16 flex items-center px-6 gap-3 border-b border-[#2d2d44]">
-        <div className="w-8 h-8 rounded-lg bg-gradient-to-tr from-[#4945ff] to-[#7b79ff] flex items-center justify-center shadow-lg shadow-indigo-500/30">
-          <Sparkles className="w-5 h-5 text-white" />
+        <div className="w-8 h-8 rounded-lg bg-transparent flex items-center justify-center overflow-hidden flex-shrink-0">
+          <img src="/logo-menu.png" alt="Logo" className="w-8 h-8 object-contain" />
         </div>
         <div>
           <h1 className="font-bold text-sm tracking-wide text-white">MATIN CMS</h1>
@@ -83,6 +83,20 @@ export const Sidebar: React.FC<SidebarProps> = ({ contentTypes }) => {
             >
               <HardDrive className="w-4 h-4" />
               <span>Media Library</span>
+            </NavLink>
+
+            <NavLink
+              to="/settings/internationalization"
+              className={({ isActive }) =>
+                `flex items-center gap-3 px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                  isActive 
+                    ? 'bg-[#4945ff] text-white shadow-sm' 
+                    : 'text-[#c0c0cf] hover:bg-[#2d2d44] hover:text-white'
+                }`
+              }
+            >
+              <Globe className="w-4 h-4 text-indigo-400" />
+              <span>Internationalization</span>
             </NavLink>
           </nav>
         </div>

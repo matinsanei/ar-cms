@@ -1,0 +1,18 @@
+[
+  {
+    "id": 1,
+    "name": "English (en)",
+    "code": "en",
+    "isDefault": true,
+    "createdAt": "2026-11-22T19:47:59.076717854+00:00",
+    "updatedAt": "2026-11-22T19:47:59.076717854+00:00"
+  },
+  {
+    "id": 11,
+    "name": "Persian / Farsi (fa)",
+    "code": "fa",
+    "isDefault": false,
+    "createdAt": "2026-11-22T20:21:47.769965196+00:00",
+    "updatedAt": "2026-11-22T20:21:47.781943553+00:00"
+  }
+]

@@ -4,11 +4,16 @@
   "info": {
     "singularName": "test",
     "pluralName": "tests",
-    "displayName": "test"
+    "displayName": "Test"
   },
   "attributes": {
     "qweda": {
       "type": "uid",
+      "required": false,
+      "unique": false
+    },
+    "demo": {
+      "type": "string",
       "required": false,
       "unique": false
     },

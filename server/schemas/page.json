@@ -10,6 +10,11 @@
   "options": {
     "draftAndPublish": true
   },
+  "pluginOptions": {
+    "i18n": {
+      "localized": true
+    }
+  },
   "attributes": {
     "title": {
       "type": "string",
@@ -21,7 +26,25 @@
       "unique": true
     },
     "blocks": {
-      "type": "json"
+      "type": "dynamiczone",
+      "components": [
+        "blocks.hero-carousel",
+        "blocks.hero-grid",
+        "blocks.promotional-banner",
+        "blocks.icon-grid",
+        "blocks.marquee",
+        "blocks.brand-slider",
+        "blocks.featured-products",
+        "blocks.new-products",
+        "blocks.daily-deal",
+        "blocks.hot-deals",
+        "blocks.card-showcase",
+        "blocks.category-showcase",
+        "blocks.categories",
+        "blocks.artemis-block",
+        "mock-blocks.image-features",
+        "product-listing.searchbar"
+      ]
     },
     "seo": {
       "type": "json"
